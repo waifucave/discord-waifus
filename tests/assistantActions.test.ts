@@ -1,5 +1,8 @@
-import { readFile } from "node:fs/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { CastRuntime } from "../src/orchestration/runtime.js";
+import type { ModerationInput } from "../src/discord/moderation.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readDmLimit, readDmState, updateDmLimit, updateDmState } from "../src/orchestration/dm/dmStore.js";
 import type { AssistantModelClient } from "../src/api/assistant/service.js";
 import { ASSISTANT_TEST_MODEL, scriptedAssistantClient } from "./assistantFakes.js";
@@ -305,14 +308,15 @@ function scriptedToolPipeline(
   args: Record<string, unknown>,
   capture: (result: string) => void
 ): AssistantModelClient {
-  return scriptedAssistantClient(({ round, toolResults }) => {
-    if (round === 0) return { toolCalls: [{ name: toolName, args }] };
+  return scriptedAssistantClient(({ round, request, toolResults }) => {
+    if (round === 0 && !request.tools?.some((tool) => tool.name === toolName)) return { toolCalls: [{ name: "Glossary", args: { query: toolName, type: "tool", maxResults: 1 } }] };
+    if (round === 0 || (round === 1 && toolResults[0]?.name === "Glossary")) return { toolCalls: [{ name: toolName, args }] };
     capture(toolResults[0]!.result);
     return { text: "The secure dashboard card is ready." };
   });
 }
 
-async function makeActionApp(pipeline: AssistantModelClient, state: FakeRemoteState) {
+async function makeActionApp(pipeline: AssistantModelClient, state: FakeRemoteState, castRuntime?: CastRuntime) {
   const root = await makeTempRoot("waifus-assistant-actions-");
   roots.push(root);
   await ensureDataLayout(root);
@@ -334,6 +338,7 @@ async function makeActionApp(pipeline: AssistantModelClient, state: FakeRemoteSt
     runtime,
     storage,
     assistant: { modelClient: pipeline },
+    castRuntime,
     remoteAccess: fakeRemoteAccess(state),
     remoteTrust: { isAuthorized: () => state.authorized },
     administration: { auditStore }
@@ -648,6 +653,102 @@ describe("assistant action API", () => {
       canonicalTarget: actionTarget
     }), undefined, { method: "GET", url: actionTarget });
     expect(action.statusCode).toBe(404);
+  });
+
+  it.each(["ban", "unban", "kick"] as const)("requires a confirmed exact dashboard card for Discord %s", async (action) => {
+    let toolResult = "";
+    const state: FakeRemoteState = { authorized: true, enabled: false, updateInputs: [], approvalInputs: [], invitationActors: [], pairingRequest: undefined };
+    const args = { guildId: "100000000000000001", userId: "100000000000000002", reason: "Moderator decision" };
+    const moderateMember = vi.fn(async (input: ModerationInput) => ({ status: action === "ban" ? "banned" : action === "kick" ? "kicked" : "unbanned", guildId: input.guildId, userId: "userId" in input ? input.userId : undefined }));
+    const { app, auditStore } = await makeActionApp(scriptedToolPipeline(`${action}_member`, args, (r) => { toolResult = r; }), state, { moderateMember } as unknown as CastRuntime);
+    const direct = await app.inject({ method: "POST", url: `/api/servers/${args.guildId}/moderation`, payload: { ...args, action } });
+    expect(direct.statusCode).toBe(403);
+    await createRemoteActionConversation(app);
+    expect(moderateMember).not.toHaveBeenCalled();
+    const proposed = JSON.parse(toolResult);
+    expect(proposed).toMatchObject({ status: "confirmation_required", category: `discord_${action}` });
+    const confirmTarget = `/api/assistant/actions/${proposed.actionId}/confirm`;
+    const confirmed = await dispatchInternal(app, remotePrincipal({ method: "POST", canonicalTarget: confirmTarget }), undefined, {
+      method: "POST", url: confirmTarget, headers: { "idempotency-key": bytes32(0x98) }
+    });
+    expect(confirmed.statusCode, confirmed.body).toBe(200);
+    expect(confirmed.json()).toMatchObject({ status: "completed", category: `discord_${action}` });
+    expect(moderateMember).toHaveBeenCalledExactlyOnceWith({ ...args, action });
+    expect((await auditStore.list()).some((record) => record.action === "discord.moderation")).toBe(true);
+  });
+
+  it("requires the deferred tool to have been offered in a previous model round and resets it next turn", async () => {
+    let capture = "";
+    const state: FakeRemoteState = { authorized: true, enabled: false, updateInputs: [], approvalInputs: [], invitationActors: [], pairingRequest: undefined };
+    const args = { guildId: "100000000000000001", userId: "100000000000000002", reason: "Spam" };
+    const moderateMember = vi.fn();
+    const scripted = scriptedAssistantClient(({ round, request, toolResults }) => {
+      const names = request.tools?.map((tool) => tool.name) ?? [];
+      if (round === 0) {
+        expect(names).not.toContain("ban_member");
+        return { toolCalls: [{ name: "Glossary", args: { query: "tool:ban_member, tool:unban_member, skill:moderation" } }, { name: "ban_member", args }] };
+      }
+      if (round === 1) {
+        expect(names).toContain("ban_member");
+        expect(names).toContain("unban_member");
+        expect(JSON.parse(toolResults[0]!.result).results.find((row: { id: string }) => row.id === "moderation").content).toContain("Respect House bot");
+        expect(toolResults[1]!.result).toContain("was not offered this round");
+        return { toolCalls: [{ name: "ban_member", args }] };
+      }
+      capture = toolResults[0]!.result;
+      return { text: "card" };
+    });
+    const { app } = await makeActionApp(scripted, state, { moderateMember } as unknown as CastRuntime);
+    const id = await createRemoteActionConversation(app);
+    expect(JSON.parse(capture)).toMatchObject({ status: "confirmation_required", category: "discord_ban" });
+    expect(moderateMember).not.toHaveBeenCalled();
+    const target = `/api/assistant/conversations/${id}/messages`;
+    const response = await dispatchInternal(app, remotePrincipal({ method: "POST", canonicalTarget: target }), undefined, { method: "POST", url: target, headers: { "idempotency-key": bytes32(0x99) }, payload: { content: "another turn" } });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(moderateMember).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("copies an exact non-private waifu image only after confirmation (changed=%s)", async (changed) => {
+    let toolResult = "";
+    const state: FakeRemoteState = { authorized: true, enabled: false, updateInputs: [], approvalInputs: [], invitationActors: [], pairingRequest: undefined };
+    const { app, storage } = await makeActionApp(scriptedToolPipeline("set_waifu_profile_image", { waifuId: "yuki", path: "avatar.png", kind: "pfp" }, (r) => { toolResult = r; }), state);
+    expect((await app.inject({ method: "POST", url: "/api/waifus", payload: { id: "yuki", name: "Yuki", displayName: "Yuki" } })).statusCode).toBe(201);
+    const source = storage.dataPath("user/waifus/yuki/home/avatar.png");
+    await mkdir(path.dirname(source), { recursive: true });
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    await writeFile(source, png);
+    await createRemoteActionConversation(app);
+    const proposed = JSON.parse(toolResult);
+    expect(proposed).toMatchObject({ status: "confirmation_required", category: "waifu_profile_image" });
+    expect((await app.inject({ method: "GET", url: "/api/waifus/yuki/assets/pfp" })).statusCode).toBe(404);
+    if (changed) await writeFile(source, Buffer.concat([png, Buffer.from([4])]));
+    const confirmTarget = `/api/assistant/actions/${proposed.actionId}/confirm`;
+    const confirmed = await dispatchInternal(app, remotePrincipal({ method: "POST", canonicalTarget: confirmTarget }), undefined, { method: "POST", url: confirmTarget, headers: { "idempotency-key": bytes32(0x98) } });
+    if (changed) { expect(confirmed.statusCode).toBe(409); return; }
+    expect(confirmed.statusCode, confirmed.body).toBe(200);
+    const saved = await app.inject({ method: "GET", url: "/api/waifus/yuki/assets/pfp" });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.rawPayload).toEqual(png);
+  });
+
+  it.each([false, true])("binds a deferred waifu file deletion to the exact hash (changed=%s)", async (changed) => {
+    let toolResult = "";
+    const state: FakeRemoteState = { authorized: true, enabled: false, updateInputs: [], approvalInputs: [], invitationActors: [], pairingRequest: undefined };
+    const { app, storage } = await makeActionApp(scriptedToolPipeline("delete_file", { waifuId: "yuki", path: "example.txt" }, (r) => { toolResult = r; }), state);
+    expect((await app.inject({ method: "POST", url: "/api/waifus", payload: { id: "yuki", name: "Yuki", displayName: "Yuki" } })).statusCode).toBe(201);
+    const source = storage.dataPath("user/waifus/yuki/home/example.txt");
+    await mkdir(path.dirname(source), { recursive: true });
+    await writeFile(source, "original");
+    await createRemoteActionConversation(app);
+    const proposed = JSON.parse(toolResult);
+    expect(proposed).toMatchObject({ status: "confirmation_required", category: "waifu_file_delete" });
+    expect(await readFile(source, "utf8")).toBe("original");
+    if (changed) await writeFile(source, "updated");
+    const confirmTarget = `/api/assistant/actions/${proposed.actionId}/confirm`;
+    const confirmed = await dispatchInternal(app, remotePrincipal({ method: "POST", canonicalTarget: confirmTarget }), undefined, { method: "POST", url: confirmTarget, headers: { "idempotency-key": bytes32(0x98) } });
+    if (changed) { expect(confirmed.statusCode).toBe(409); expect(await readFile(source, "utf8")).toBe("updated"); return; }
+    expect(confirmed.statusCode, confirmed.body).toBe(200);
+    await expect(readFile(source, "utf8")).rejects.toThrow();
   });
 
   it("confirms one exact action for the originating remote browser and audits that actor", async () => {

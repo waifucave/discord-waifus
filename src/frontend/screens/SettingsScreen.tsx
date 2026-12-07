@@ -182,12 +182,21 @@ function sameChoice(a: ModelChoice | undefined, b: ModelChoice | undefined): boo
 /* ================= permissions ================= */
 
 /**
- * Who may use what from Discord (§36), by Discord user ID, whatever their roles in a server. For
- * now one list: the House bot's `/norma`. Saves `permissions.norma`.
+ * Who may use what from Discord (§36), by Discord user ID.
+ * Separate lists for general /norma access and Discord moderation.
  */
 function PermissionsTab() {
+  return <div className="content">
+    <DiscordPermissionList field="norma" />
+    <DiscordPermissionList field="normaModeration" />
+    <div className="cell growcell" />
+  </div>;
+}
+
+function DiscordPermissionList({ field }: { field: "norma" | "normaModeration" }) {
+  const moderation = field === "normaModeration";
   const config = useApi<AppConfig>((s) => api.getConfig(s), []);
-  const stored = config.data?.permissions?.norma;
+  const stored = config.data?.permissions?.[field];
   const [draft, setDraft] = useState<string[] | undefined>(undefined);
   const [entry, setEntry] = useState("");
   const [saving, setSaving] = useState(false);
@@ -210,10 +219,10 @@ function PermissionsTab() {
     setSaving(true);
     setMessage(undefined);
     try {
-      const saved = await api.putConfig({ permissions: { norma: draft } });
+      const saved = await api.putConfig({ permissions: { [field]: draft } });
       config.setData(saved);
       setDraft(undefined);
-      setMessage({ tone: "ok", text: draft.length === 0 ? "Saved. Nobody can use /norma." : `Saved. ${draft.length === 1 ? "1 person" : `${draft.length} people`} can use /norma.` });
+      setMessage({ tone: "ok", text: moderation ? "Saved moderation permissions." : draft.length === 0 ? "Saved. Nobody can use /norma." : `Saved. ${draft.length === 1 ? "1 person" : `${draft.length} people`} can use /norma.` });
     } catch (err) {
       setMessage({ tone: "err", text: (err as Error).message });
     } finally {
@@ -222,10 +231,10 @@ function PermissionsTab() {
   };
 
   return (
-    <div className="content">
+    <>
       <SectionHead
-        title="Who can use /norma"
-        hint="In any server the House bot is in, these Discord users can type /norma <text> to ask Norma, whatever their roles there; only they see her answer. She reads and changes your setup for them as she does here (never anyone's DMs), except changes that need a confirmation card, and she can never change this list. Applies at once."
+        title={moderation ? "Who can moderate with /norma" : "Who can use /norma"}
+        hint={moderation ? "These users must also be on the /norma list and have the relevant Discord moderation permission in the current server or channel. They can perform one exact moderation action per explicit command. The House bot must have permission too; bulk deletion requires the dashboard." : "In any server the House bot is in, these Discord users can type /norma <text> to ask Norma, whatever their roles there; only they see her answer. She reads and changes your setup for them as she does here (never anyone's DMs), except changes that need a confirmation card, and she can never change this list. Applies at once."}
         actions={
           <>
             {changed && (
@@ -259,9 +268,9 @@ function PermissionsTab() {
       ))}
       <div className="fgrid pair-action">
         <div className="fcell" style={{ gridColumn: "span 2" }}>
-          <label className="field-label" htmlFor="norma-user">Discord user ID</label>
+          <label className="field-label" htmlFor={`${field}-user`}>Discord user ID</label>
           <input
-            id="norma-user"
+            id={`${field}-user`}
             className="input mono"
             placeholder="123456789012345678"
             value={entry}
@@ -274,8 +283,7 @@ function PermissionsTab() {
           Add
         </button>
       </div>
-      <div className="cell growcell" />
-    </div>
+    </>
   );
 }
 

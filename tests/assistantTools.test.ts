@@ -3,7 +3,9 @@ import { createApiServer } from "../src/api/server.js";
 import { createRuntimeState } from "../src/backend/runtime.js";
 import { ensureDataLayout } from "../src/config/layout.js";
 import { StorageService } from "../src/storage/storageService.js";
-import { executeAssistantTool, toolDefs } from "../src/api/assistant/tools.js";
+import { GLOSSARY_RESULT_MAX_CHARS } from "../src/api/assistant/glossary.js";
+import { readDoc } from "../src/api/docsKb.js";
+import { executeAssistantTool, allToolDefs, toolDefs } from "../src/api/assistant/tools.js";
 import { createRemoteRequestPrincipal, LOCAL_REQUEST_PRINCIPAL } from "../src/api/requestPrincipal.js";
 import { dispatchInternal } from "../src/api/internalDispatch.js";
 import type { AssistantActionProposal } from "../src/api/assistant/actions.js";
@@ -49,6 +51,43 @@ function localToolContext(app: Awaited<ReturnType<typeof makeApp>>["app"]) {
 }
 
 describe("assistant tools", () => {
+  it("searches deferred tools, docs and skills without invoking operations", async () => {
+    const { app } = await makeApp();
+    try {
+      const activated: string[] = [];
+      const ctx = { ...localToolContext(app), activateDeferred: (names: string[]) => activated.push(...names) };
+      const core = toolDefs().map((tool) => tool.name);
+      expect(core).toContain("Glossary");
+      expect(core).not.toContain("skill_read");
+      expect(core).not.toContain("docs_read");
+      expect(core).not.toContain("docs_search");
+      expect(allToolDefs().map((tool) => tool.name)).not.toContain("docs_read");
+      expect(allToolDefs().map((tool) => tool.name)).not.toContain("skill_read");
+      expect(allToolDefs().map((tool) => tool.name)).not.toContain("docs_search");
+      expect(core).not.toContain("ban_member");
+      expect(core).not.toContain("timeout_member");
+      expect(core).not.toContain("list_banned_members");
+      const match = JSON.parse(await executeAssistantTool(ctx, "Glossary", JSON.stringify({ query: "temporarily silence someone", type: "tool", maxResults: 3 }))).results;
+      expect(match.map((row: { id: string }) => row.id)).toContain("timeout_member");
+      expect(match).toHaveLength(3);
+      expect(activated).toContain("timeout_member");
+      expect(toolDefs(undefined, new Set(activated)).map((tool) => tool.name)).toContain("timeout_member");
+      const exact = JSON.parse(await executeAssistantTool(ctx, "Glossary", '{"query":"unban_member","type":"tool","maxResults":1}')).results;
+      expect(exact[0].id).toBe("unban_member");
+      const skills = JSON.parse(await executeAssistantTool(ctx, "Glossary", '{"query":"moderation ban","type":"skill","maxResults":1}')).results;
+      expect(skills[0]).toMatchObject({ type: "skill", id: "moderation" });
+      expect(skills[0].content).toBeUndefined();
+      const loadedSkill = JSON.parse(await executeAssistantTool(ctx, "Glossary", '{"query":"skill:moderation"}')).results[0];
+      expect(loadedSkill.content).toContain("Respect House bot");
+      const unsafe = JSON.parse(await executeAssistantTool(ctx, "Glossary", '{"query":"skill:../moderation"}'));
+      expect(unsafe).toEqual({ results: [], unresolved: ["skill:../moderation"] });
+      const docs = JSON.parse(await executeAssistantTool(ctx, "Glossary", '{"query":"Discord bot token permissions","type":"docs","maxResults":2}')).results;
+      expect(docs.length).toBeGreaterThan(0);
+      expect(docs.every((row: { type: string }) => row.type === "docs")).toBe(true);
+      expect(JSON.parse(await executeAssistantTool(ctx, "Glossary", '{"query":"zzzzzzzzzzzz","maxResults":1}')).results).toEqual([]);
+      expect(await executeAssistantTool(ctx, "Glossary", '{"query":"ban","maxResults":100}')).toContain("Tool failed");
+    } finally { await app.close(); }
+  });
   it("never uses JSON-Schema type arrays (Google proto schemas reject them)", () => {
     const offenders: string[] = [];
     const walk = (node: unknown, path: string) => {
@@ -63,13 +102,15 @@ describe("assistant tools", () => {
         }
       }
     };
-    for (const tool of toolDefs()) walk(tool.inputSchema, tool.name);
+    for (const tool of allToolDefs()) walk(tool.inputSchema, tool.name);
     expect(offenders).toEqual([]);
   });
 
   it("exposes every spec tool as a ModelTool with a JSON input schema", () => {
-    const names = toolDefs().map((tool) => tool.name);
+    const names = allToolDefs().map((tool) => tool.name);
     for (const required of [
+      "ban_member",
+      "unban_member",
       "get_runtime_status",
       "list_providers",
       "set_provider_key",
@@ -110,8 +151,7 @@ describe("assistant tools", () => {
       "revoke_remote_device",
       "reconnect_remote_access",
       "get_remote_access_diagnostics",
-      "docs_search",
-      "docs_read"
+      "Glossary"
     ]) {
       expect(names, required).toContain(required);
     }
@@ -119,7 +159,7 @@ describe("assistant tools", () => {
     for (const retired of ["get_agent_config", "update_agent_config", "search_memories", "add_memory", "update_memory", "delete_memory", "trigger_orchestrator", "trigger_stage_manager", "get_orchestrator_history", "regenerate_waifu_digest", "list_one_shot_models", "forget_user"]) {
       expect(names, retired).not.toContain(retired);
     }
-    for (const tool of toolDefs()) {
+    for (const tool of allToolDefs()) {
       expect(typeof tool.description, tool.name).toBe("string");
       expect((tool.inputSchema as { type?: unknown }).type, tool.name).toBe("object");
     }
@@ -534,15 +574,62 @@ describe("assistant tools", () => {
     }
   });
 
-  it("searches and reads the docs KB", async () => {
+  it("loads multiple exact tools, docs and skills in a single Glossary call", async () => {
     const { app } = await makeApp();
     try {
-      const results = await executeAssistantTool(localToolContext(app), "docs_search", JSON.stringify({ query: "discord bot token intents" }));
-      expect(results).toContain("discord-setup");
-      const doc = await executeAssistantTool(localToolContext(app), "docs_read", JSON.stringify({ slug: "waifus" }));
-      expect(doc).toContain("persona");
-    } finally {
-      await app.close();
-    }
+      const activated: string[] = [];
+      const ctx = { ...localToolContext(app), activateDeferred: (names: string[]) => activated.push(...names) };
+      const call = async (query: string, options = {}) => JSON.parse(await executeAssistantTool(ctx, "Glossary", JSON.stringify({ query, ...options })));
+      const mixed = await call("ban_member, tool:unban_member, skill:moderation, docs:waifus, tool:wake_waifu");
+      expect(mixed.results.map((row: { id: string }) => row.id)).toEqual(["ban_member", "unban_member", "moderation", "waifus", "wake_waifu"]);
+      expect(mixed.results[0]).toMatchObject({ type: "tool", match: "exact", available: "next_round" });
+      expect(mixed.results[2].content).toContain("Respect House bot");
+      expect(mixed.results[3].content).toContain("persona");
+      expect(mixed.results[4]).toMatchObject({ type: "tool", available: "always" });
+      expect(activated).toEqual(["ban_member", "unban_member"]);
+      expect((await call("ban_member")).results.map((row: { id: string }) => row.id)).toEqual(["ban_member"]);
+      const ambiguous = await call("remote-access");
+      expect(ambiguous.results.map((row: { type: string }) => row.type).sort()).toEqual(["docs", "skill"]);
+      expect(ambiguous.results.every((row: { content: string }) => !!row.content)).toBe(true);
+      expect((await call("remote-access", { type: "skill" })).results).toHaveLength(1);
+      const bounded = await call("ban_member, unban_member, kick_member", { maxResults: 2 });
+      expect(bounded.results.map((row: { id: string }) => row.id)).toEqual(["ban_member", "unban_member"]);
+      expect(bounded.omitted).toEqual(["tool:kick_member"]);
+      const six = await call("ban_member,unban_member,kick_member,timeout_member,clear_member_timeout,add_member_role");
+      expect(six.results).toHaveLength(6);
+      expect((await call("tool:ban_member, tool:ban_member")).results).toHaveLength(1);
+      const search = await call("discord bot token intents", { type: "docs" });
+      expect(search.results.some((row: { id: string }) => row.id === "discord-setup")).toBe(true);
+      expect(search.results.every((row: { content?: string }) => row.content === undefined)).toBe(true);
+    } finally { await app.close(); }
+  });
+
+  it("pages long and batched documents without producing truncated JSON or losing characters", async () => {
+    const { app } = await makeApp();
+    try {
+      const ctx = localToolContext(app);
+      const call = async (query: string, offset?: number) => {
+        const output = await executeAssistantTool(ctx, "Glossary", JSON.stringify({ query, ...(offset === undefined ? {} : { offset }) }));
+        expect(output.length).toBeLessThanOrEqual(GLOSSARY_RESULT_MAX_CHARS);
+        return JSON.parse(output);
+      };
+      const batch = await call("docs:settings, docs:api, skill:waifu-management");
+      expect(batch.results).toHaveLength(3);
+      expect(batch.results.every((row: { content: string }) => row.content.length > 0)).toBe(true);
+      for (const first of batch.results.slice(0, 2)) {
+        let loaded = first.content;
+        let next = first.nextOffset;
+        expect(next).toBeGreaterThan(0);
+        while (next !== undefined) {
+          const page = (await call(`docs:${first.id}`, next)).results[0];
+          expect(page.offset).toBe(next);
+          loaded += page.content;
+          if (page.nextOffset !== undefined) expect(page.nextOffset).toBeGreaterThan(next);
+          next = page.nextOffset;
+        }
+        expect(loaded).toBe((await readDoc(first.id))!.content);
+      }
+      expect(await executeAssistantTool(ctx, "Glossary", '{"query":"docs:settings,docs:api","offset":1}')).toContain("one exact document");
+    } finally { await app.close(); }
   });
 });

@@ -75,6 +75,8 @@ export class FakeDiscord implements DiscordGatewayFacade {
   botRoles: Record<string, string[]> = {};
   /** Bots that can't post in a channel (§39), as `botId:channelId`; everything else can. */
   noPost = new Set<string>();
+  /** A disconnected bot or an uncached channel/member: permission is not known. */
+  unknownPost = new Set<string>();
   sendErrors: unknown[] = [];
   private counter = 0n;
 
@@ -210,7 +212,8 @@ export class FakeDiscord implements DiscordGatewayFacade {
   }
 
   canPost(input: { botId: string; guildId: string; channelId: string }) {
-    return !this.noPost.has(`${input.botId}:${input.channelId}`);
+    const key = `${input.botId}:${input.channelId}`;
+    return this.unknownPost.has(key) ? undefined : !this.noPost.has(key);
   }
 
   async fetchBotMemberRoles(input: { botId: string; guildId: string }) {

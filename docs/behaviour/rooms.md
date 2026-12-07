@@ -53,7 +53,9 @@ up from the pause start ([triggers.md](triggers.md)).
   `+N more from <name>` line.
 - Several waifus woken only by one `@everyone`/shared-role ping are staggered 0–20 s.
 - A person's burst is held 1.5 s after their last message (longer while they keep typing, at most
-  10 s from the first).
+  10 s from the first). Ordinary room wakes and Jev require a confirmed reachable bot in the current
+  cast; unknown permissions fail closed. A direct address to a muted/banned waifu does not cause
+  Jev to select someone else. Explicit owner wakes and watches are separate.
 
 ## Posting in a room
 
@@ -69,7 +71,7 @@ up from the pause start ([triggers.md](triggers.md)).
   (`repairMalformedMentions`), then resolves like any `<@Name>`; an unknown name stays as written;
 - her bot timed out in that server by a moderator (§41) → `error: the message could not be sent:
   you're timed out in this server until <day time>, so you can't post anywhere in it before then`;
-  she isn't woken there until it ends ([detector.md](detector.md)); the app never lifts a timeout;
+  ordinary room wakes are suppressed there until it ends ([detector.md](detector.md)); the app never lifts a timeout. Confirmed bans, timeouts and newly denied text-send permission in a room she is cast in produce a separate internal `<moderation-notification>`, not a Discord message; it names the server/channel and expiry where available, and actively triggers a turn even if her daily budget is exhausted. Global pause or disabled state still holds the wake.
 - Discord 50001/50013 (no access/permission) → `error: the message could not be sent: Discord says
   you can't post in this room right now; that can change, so try again later`. A channel she is
   cast in that her bot can't see is opened to it by the House bot (§42,

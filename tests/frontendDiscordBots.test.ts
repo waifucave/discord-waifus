@@ -92,6 +92,8 @@ describe("intent and permission lists match what the gateway uses", () => {
   it("the House bot asks for Message Content (and Server Members only when enabled), the portal list says the same", async () => {
     const plain = await requestedIntents("house");
     expect(plain).toContain("MessageContent");
+    expect(plain).toContain("GuildModeration");
+    expect(intentListFor("house").find((intent) => intent.name === "GUILD_MODERATION")).toMatchObject({ privileged: false, portalToggle: false });
     expect(plain).not.toContain("GuildMembers");
     const withMembers = await requestedIntents("house", { guildMembersIntent: true });
     expect(withMembers).toContain("GuildMembers");
@@ -107,7 +109,7 @@ describe("intent and permission lists match what the gateway uses", () => {
     const automatic = intentListFor("house").filter((intent) => !intent.portalToggle).map((intent) => intent.name);
     for (const name of plain.filter((n) => !PRIVILEGED.has(n))) {
       // discord.js' name for the Guild Expressions intent is GuildEmojisAndStickers.
-      const listed = name === "GuildEmojisAndStickers" ? "guildexpressions" : name.toLowerCase();
+      const listed = name === "GuildEmojisAndStickers" ? "guildexpressions" : name === "GuildBans" ? "guildmoderation" : name.toLowerCase();
       expect(automatic.map((n) => n.replace(/_/g, "").toLowerCase())).toContain(listed);
     }
   });

@@ -27,6 +27,11 @@ export const MENTION_REASONS: ReadonlySet<WakeReason> = new Set(["mention", "nam
 /** Direct wakes (§5.2 unsent-reply check). */
 export const DIRECT_REASONS: ReadonlySet<WakeReason> = new Set(["mention", "name", "role", "dm", "owner"]);
 
+/** Explicit owner nudges and confirmed moderation events can trigger a life turn over budget. */
+export function isBudgetExemptWake(wake: Pick<Wake, "reason">): boolean {
+  return wake.reason === "owner" || wake.reason === "moderation";
+}
+
 export function newWakeId(): string {
   return `w${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
 }
@@ -118,7 +123,7 @@ export function withDeferred(queue: WakeQueue, wake: Wake, now: Date): WakeQueue
   };
   // A `morning` batch deferred again (her budget ran out before she read it) is carried whole.
   // A DM wake that carried a watch match (§16.5) keeps its note too.
-  const keepsNote = wake.reason === "reminder" || wake.reason === "plan" || wake.reason === "watch" || wake.reason === "watch_timeout" || wake.reason === "owner" || wake.reason === "followup" || wake.reason === "morning" || wake.reasons?.includes("watch") === true;
+  const keepsNote = wake.reason === "reminder" || wake.reason === "plan" || wake.reason === "watch" || wake.reason === "watch_timeout" || wake.reason === "owner" || wake.reason === "moderation" || wake.reason === "followup" || wake.reason === "morning" || wake.reasons?.includes("watch") === true;
   if (keepsNote) deferred.items.push(wake);
   if (wake.placeKey && (wake.reason !== "reminder" && wake.reason !== "followup")) {
     const place = { ...(deferred.places[wake.placeKey] ?? emptyPlace()) };

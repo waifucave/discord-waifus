@@ -193,6 +193,7 @@ export const ROUTE_POLICY_MANIFEST: readonly RoutePolicyDefinition[] = Object.fr
     "transactional",
     "waifu.asset.banner.write"
   ),
+  mutation("POST", "/api/waifus/:waifuId/assets/from-file", "transactional", "waifu.asset.from_file"),
   safe("/api/waifus/:waifuId/assets/:kind"),
   safe("/api/waifus/:waifuId/discord-profile"),
   mutation("POST", "/api/waifus/:waifuId/discord-profile/sync", "reconciled", "waifu.discord_profile.sync"),
@@ -207,6 +208,8 @@ export const ROUTE_POLICY_MANIFEST: readonly RoutePolicyDefinition[] = Object.fr
   ),
   mutation("DELETE", "/api/servers/:guildId", "transactional", "server.delete"),
   safe("/api/servers/:guildId/threads"),
+  safe("/api/servers/:guildId/moderation"),
+  mutation("POST", "/api/servers/:guildId/moderation", "non_replayable", "discord.moderation"),
   safe("/api/servers/:guildId/members"),
   mutation(
     "POST",

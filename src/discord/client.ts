@@ -18,6 +18,7 @@ import {
   PermissionsBitField
 } from "discord.js";
 import type { AutocompleteInteraction, ChatInputCommandInteraction, ClientOptions } from "discord.js";
+import { moderateGuildMember, readGuildModeration, type ModerationInput, type ModerationResult, type ModerationQuery, type ModerationQueryResult } from "./moderation.js";
 import { Logger } from "../backend/logger.js";
 import { ContextMessage } from "../orchestration/contextMessages.js";
 import {
@@ -128,6 +129,8 @@ export const CHANNEL_ACCESS_REASON = "Discord Waifus: the owner cast this waifu 
 
 export interface DiscordGatewayFacade {
   connect(): Promise<DiscordRuntimeStatus>;
+  moderateMember?(input: ModerationInput, requesterId?: string): Promise<ModerationResult>;
+  readModeration?(input: ModerationQuery, requesterId?: string): Promise<ModerationQueryResult>;
   disconnect(): Promise<void>;
   onMessage?(listener: DiscordMessageListener): () => void;
   /** Spec 9.5: a thread or forum post was created, changed (archived, locked, renamed) or deleted. */
@@ -200,7 +203,7 @@ export interface DiscordGatewayFacade {
   /**
    * Living cast §39: whether a bot can post in a server's channel (in the server, View Channel and
    * Send Messages, or Send Messages in Threads for a thread). Undefined when it can't be told (the
-   * bot not connected, the channel not cached): callers treat that as "can".
+   * bot not connected, the channel not cached): room wakes and the detector require confirmed true.
    */
   canPost?(input: { botId: string; guildId: string; channelId: string }): boolean | undefined;
   /**
@@ -220,6 +223,7 @@ export interface DiscordGatewayFacade {
    * Living cast §10.2: a bot's own guild member changed (Discord sends the current user's member
    * updates without the members intent); `roleIds` excludes `@everyone`.
    */
+  onWaifuModeration?(listener: (event: WaifuModerationEvent) => void): () => void;
   onBotRolesChange?(listener: (event: { botId: string; guildId: string; roleIds: string[] }) => void): () => void;
   /**
    * Intents are fixed at login: after a waifu write that changes `dm.allowDms`, `botId` or
@@ -298,6 +302,13 @@ export type DiscordMessageEvent = {
   /** Set when `channelId` is a thread or forum post (its parent is `thread.parentId`). */
   thread?: DiscordThreadInfo;
 };
+
+/** Confirmed Discord moderation events, not inferred from missing guild/channel cache entries. */
+export type WaifuModerationEvent = {
+  botId: string;
+  guildId: string;
+  guildName?: string;
+} & ({ kind: "banned" } | { kind: "timed_out"; until: string } | { kind: "text_muted"; channelId: string; channelName?: string });
 
 export type DiscordMessageListener = (event: DiscordMessageEvent) => void | Promise<void>;
 
@@ -482,6 +493,11 @@ export class DiscordJsGateway implements DiscordGatewayFacade {
   private readonly waifuRoleRetrying = new Set<string>();
   /** §41: waifu roles found not to be the House bot's alone (made by someone else, or edited since): left as they are. */
   private readonly waifuRolesNotOurs = new Set<string>();
+  private readonly moderationListeners = new Set<(event: WaifuModerationEvent) => void>();
+  private readonly pendingModeration: WaifuModerationEvent[] = [];
+  private readonly bannedWaifuGuilds = new Set<string>();
+  private readonly timedOutWaifuGuilds = new Map<string, number>();
+  private readonly postingBaseline = new Map<string, Set<string>>();
   private readonly joinedGuildListeners = new Set<(event: { botId: string; guildId: string }) => void>();
   private readonly waifuAutocompleteListeners = new Set<DiscordWaifuAutocompleteListener>();
   private readonly recentMentionRefreshes = new Map<string, number>();
@@ -693,6 +709,13 @@ export class DiscordJsGateway implements DiscordGatewayFacade {
       kind
     });
     if (kind === "waifu") {
+      for (const guild of client.guilds.cache.values()) {
+        const key = `${bot.id}:${guild.id}`;
+        const until = guild.members?.me?.communicationDisabledUntilTimestamp;
+        if (this.postingBaseline.has(key)) this.observeTimeout(bot.id, guild.id, guild.name, until);
+        else if (until && until > Date.now()) this.timedOutWaifuGuilds.set(key, until);
+        this.observePostingPermissions(bot.id, guild.id);
+      }
       for (const listener of this.waifuReadyListeners) this.dispatchTo(listener, { botId: bot.id });
     }
     // §37: the House bot gives the waifu role: to every waifu bot when it connects, to this one when it does.
@@ -1155,15 +1178,24 @@ export class DiscordJsGateway implements DiscordGatewayFacade {
     const guild = client.guilds.cache.get(input.guildId);
     // A connected bot has every server it is in cached: not there, it is not in that server.
     if (!guild) return false;
-    const channel = guild.channels?.cache?.get(input.channelId);
+    if (guild.available === false) return undefined;
     const me = guild.members?.me;
-    if (!channel || !me || !("permissionsFor" in channel)) return undefined;
-    // §41: a timed-out bot can't post or type anywhere in the server until it ends.
+    if (!me) return undefined;
+    // Check server-wide timeout even when the channel is missing from this bot's cache.
     if (me.isCommunicationDisabled?.()) return false;
+    const channel = guild.channels?.cache?.get(input.channelId);
+    if (!channel || !("permissionsFor" in channel)) return undefined;
     const permissions = channel.permissionsFor(me);
     if (!permissions) return undefined;
-    const send = channel.isThread() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages;
-    return permissions.has([PermissionFlagsBits.ViewChannel, send]);
+    const thread = channel.isThread();
+    const send = thread ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages;
+    if (!permissions.has([PermissionFlagsBits.ViewChannel, send])) return false;
+    // Thread permissions inherit the parent's bitfield, but a private thread also needs
+    // membership (unless Manage Threads) and a locked archived thread cannot be reopened by a normal bot.
+    if (thread && ((channel.type === ChannelType.PrivateThread && !channel.joined) || (channel.archived && channel.locked))) {
+      return permissions.has([PermissionFlagsBits.ManageThreads]);
+    }
+    return true;
   }
 
   async openChannelFor(input: { botId: string; guildId: string; channelId: string }): Promise<ChannelAccessResult> {
@@ -1259,6 +1291,78 @@ export class DiscordJsGateway implements DiscordGatewayFacade {
       for (const guild of client.guilds.cache.values()) this.dispatchTo(listener, guildSnapshotEvent(guild));
     }
     return () => this.directoryListeners.delete(listener);
+  }
+
+  onWaifuModeration(listener: (event: WaifuModerationEvent) => void): () => void {
+    this.moderationListeners.add(listener);
+    // The runtime subscribes after the gateway connected. Seed a baseline without turning
+    // existing restrictions or incomplete startup caches into new moderation events.
+    for (const [botId, client] of this.clients) {
+      if (botId === this.options.house.id) continue;
+      for (const guild of client.guilds.cache.values()) {
+        const key = `${botId}:${guild.id}`;
+        const until = guild.members?.me?.communicationDisabledUntilTimestamp;
+        if (until && until > Date.now()) this.timedOutWaifuGuilds.set(key, until);
+        this.observePostingPermissions(botId, guild.id, false);
+      }
+    }
+    for (const event of this.pendingModeration.splice(0)) this.dispatchTo(listener, event);
+    return () => this.moderationListeners.delete(listener);
+  }
+
+  private emitModeration(event: WaifuModerationEvent): void {
+    if (this.moderationListeners.size === 0) {
+      this.pendingModeration.push(event);
+      if (this.pendingModeration.length > 256) this.pendingModeration.shift();
+    } else for (const listener of this.moderationListeners) this.dispatchTo(listener, event);
+  }
+
+  private waifuBotForUser(userId: string): string | undefined {
+    return (this.options.waifus ?? []).find((bot) => bot.applicationId === userId || bot.id === userId || this.clients.get(bot.id)?.user?.id === userId)?.id;
+  }
+
+  private observeBan(guildId: string, guildName: string | undefined, userId: string, banned: boolean): void {
+    const botId = this.waifuBotForUser(userId);
+    if (!botId) return;
+    const key = `${botId}:${guildId}`;
+    if (!banned) { this.bannedWaifuGuilds.delete(key); return; }
+    if (this.bannedWaifuGuilds.has(key)) return;
+    this.bannedWaifuGuilds.add(key);
+    this.emitModeration({ kind: "banned", botId, guildId, guildName });
+  }
+
+  private observeTimeout(botId: string, guildId: string, guildName: string | undefined, until: number | null | undefined): void {
+    const key = `${botId}:${guildId}`;
+    if (!until || until <= Date.now()) { this.timedOutWaifuGuilds.delete(key); return; }
+    if (Math.abs((this.timedOutWaifuGuilds.get(key) ?? 0) - until) <= 1000) return;
+    this.timedOutWaifuGuilds.set(key, until);
+    this.emitModeration({ kind: "timed_out", botId, guildId, guildName, until: new Date(until).toISOString() });
+  }
+
+  /** Detect an actual text-send permission loss, not a role name, unavailable cache, ban or timeout.
+   * No REST/inference calls here. The runtime restricts channel notices to the configured cast. */
+  private observePostingPermissions(botId: string, guildId: string, notify = true): void {
+    const client = this.clients.get(botId);
+    const guild = client?.guilds.cache.get(guildId);
+    const me = guild?.members?.me;
+    if (!client?.user || !guild || guild.available === false || !me || me.isCommunicationDisabled?.()) return;
+    const key = `${botId}:${guildId}`;
+    const previous = this.postingBaseline.get(key);
+    const next = new Set<string>();
+    for (const channel of guild.channels?.cache?.values() ?? []) {
+      if (!("permissionsFor" in channel) || typeof channel.isTextBased !== "function" || !channel.isTextBased()) continue;
+      const access = this.canPost({ botId, guildId, channelId: channel.id });
+      if (access === true) next.add(channel.id);
+      else if (access === undefined && previous?.has(channel.id)) next.add(channel.id); // unknown is not a transition
+      else if (notify && previous?.has(channel.id)) {
+        const permissions = channel.permissionsFor(me);
+        const send = channel.isThread() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages;
+        if (permissions && permissions.has([PermissionFlagsBits.ViewChannel]) && !permissions.has([send])) {
+          this.emitModeration({ kind: "text_muted", botId, guildId, guildName: guild.name, channelId: channel.id, channelName: channel.name });
+        }
+      }
+    }
+    this.postingBaseline.set(key, next);
   }
 
   onBotRolesChange(listener: (event: { botId: string; guildId: string; roleIds: string[] }) => void): () => void {
@@ -1651,6 +1755,29 @@ export class DiscordJsGateway implements DiscordGatewayFacade {
     };
   }
 
+  async moderateMember(input: ModerationInput, requesterId?: string): Promise<ModerationResult> {
+    const client = this.houseClient();
+    if (!client.isReady()) throw new Error("The House bot is not connected.");
+    const guild = await client.guilds.fetch({ guild: input.guildId, force: true });
+    const result = await moderateGuildMember(guild, input, requesterId);
+    // The explicit successful API operation is also authoritative. Gateway events may arrive
+    // before or after it; transition deduplication prevents a duplicate notification.
+    if (input.action === "ban" || input.action === "unban") this.observeBan(guild.id, guild.name, input.userId, input.action === "ban");
+    if (input.action === "timeout" || input.action === "clear_timeout") {
+      const botId = this.waifuBotForUser(input.userId);
+      if (botId) this.observeTimeout(botId, guild.id, guild.name, input.action === "timeout" && result.timedOutUntil ? Date.parse(result.timedOutUntil) : undefined);
+    }
+    this.options.logger?.info("Norma Discord moderation completed", { ...result, action: input.action, reason: input.reason, requesterId: requesterId ?? "dashboard" });
+    return result;
+  }
+
+  async readModeration(input: ModerationQuery, requesterId?: string): Promise<ModerationQueryResult> {
+    const client = this.houseClient();
+    if (!client.isReady()) throw new Error("The House bot is not connected.");
+    const guild = await client.guilds.fetch({ guild: input.guildId, force: true });
+    return readGuildModeration(guild, input, requesterId);
+  }
+
   private houseClient(): Client {
     const client = this.clients.get(this.options.house.id);
     if (!client) {
@@ -1695,15 +1822,40 @@ export class DiscordJsGateway implements DiscordGatewayFacade {
     client.on(Events.GuildCreate, (guild) => {
       this.ensureWaifuRoles(botId === this.options.house.id ? { guildId: guild.id } : { guildId: guild.id, botId });
       // §42: a channel she is cast in there may need opening for her bot.
-      if (botId !== this.options.house.id) for (const listener of this.joinedGuildListeners) this.dispatchTo(listener, { botId, guildId: guild.id });
+      if (botId !== this.options.house.id) {
+        this.bannedWaifuGuilds.delete(`${botId}:${guild.id}`);
+        this.observePostingPermissions(botId, guild.id, false);
+        for (const listener of this.joinedGuildListeners) this.dispatchTo(listener, { botId, guildId: guild.id });
+      }
     });
     // §37: the owner gave the House bot Manage Roles (or moved its role up) where the waifu role failed.
     if (botId === this.options.house.id) client.on(Events.GuildRoleUpdate, (_old, role) => this.retryWaifuRole(role.guild.id));
+    if (botId === this.options.house.id) {
+      client.on(Events.GuildBanAdd, (ban) => this.observeBan(ban.guild.id, ban.guild.name, ban.user.id, true));
+      client.on(Events.GuildBanRemove, (ban) => this.observeBan(ban.guild.id, ban.guild.name, ban.user.id, false));
+    } else {
+      client.on(Events.GuildRoleUpdate, (_old, role) => this.observePostingPermissions(botId, role.guild.id));
+      client.on(Events.GuildRoleDelete, (role) => this.observePostingPermissions(botId, role.guild.id));
+      client.on(Events.ChannelUpdate, (_old, channel) => { if ("guild" in channel) this.observePostingPermissions(botId, channel.guild.id); });
+      client.on(Events.ChannelCreate, (channel) => { if ("guild" in channel) this.observePostingPermissions(botId, channel.guild.id); });
+      client.on(Events.ThreadUpdate, (_old, channel) => this.observePostingPermissions(botId, channel.guild.id));
+      client.on(Events.ThreadCreate, (channel) => this.observePostingPermissions(botId, channel.guild.id));
+      client.on(Events.GuildDelete, (guild) => {
+        // Leaving, kicking, removal and outages are not evidence of a ban. Only BanAdd (or a
+        // successful ban API call) can report one.
+        this.postingBaseline.delete(`${botId}:${guild.id}`);
+        this.timedOutWaifuGuilds.delete(`${botId}:${guild.id}`);
+      });
+    }
     // The bot's own member (roles for the Living cast `role` wake, §10.2). Discord sends the current
     // user's member updates on every bot, with or without the members intent.
     client.on(Events.GuildMemberUpdate, (_old, member) => {
       if (!client.user || member.id !== client.user.id) return;
       if (botId === this.options.house.id) this.retryWaifuRole(member.guild.id);
+      else {
+        this.observeTimeout(botId, member.guild.id, member.guild.name, member.communicationDisabledUntilTimestamp);
+        this.observePostingPermissions(botId, member.guild.id);
+      }
       const event = { botId, guildId: member.guild.id, roleIds: [...member.roles.cache.keys()].filter((roleId) => roleId !== member.guild.id) };
       for (const listener of this.botRolesListeners) this.dispatchTo(listener, event);
     });
@@ -2060,6 +2212,7 @@ function discordClientOptions(kind: DiscordBotKind, o: { guildMembersIntent?: bo
     return {
       intents: [
         GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildModeration, // confirmed ban/unban events for waifu notifications
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.GuildMessageReactions,
         // Non-privileged: typing starts, so a burst waits while its author is still typing (§4.2).
@@ -2090,7 +2243,7 @@ function discordClientOptions(kind: DiscordBotKind, o: { guildMembersIntent?: bo
       ReactionUserManager: 0,
       PresenceManager: 0,
       VoiceStateManager: 0,
-      ThreadMemberManager: 0,
+      ThreadMemberManager: { maxSize: 0, keepOverLimit: (member) => member.id === member.client.user.id },
       GuildMemberManager: { maxSize: 0, keepOverLimit: (member) => member.id === member.client.user.id },
       UserManager: { maxSize: 0, keepOverLimit: (user) => user.id === user.client.user.id }
     })

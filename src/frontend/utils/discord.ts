@@ -4,7 +4,7 @@
 // PermissionFlagsBits by tests/frontendDiscordBots.test.ts.
 //
 // What each bot kind really does in 3.0 (src/discord/client.ts, `discordClientOptions`):
-// - The House bot is the one that READS: it logs in with Guilds, Guild Messages, Guild Message
+// - The House bot is the one that READS: it logs in with Guilds, Guild Moderation, Guild Messages, Guild Message
 //   Reactions, Guild Message Typing, Guild Expressions and the privileged Message Content intent (plus the privileged
 //   Server Members intent only when `discord.guildMembersIntent` is on). It fetches message
 //   history over REST, runs the owner slash commands and joins threads. It never posts. Its invite
@@ -99,6 +99,7 @@ export function intentListFor(kind: BotKind): IntentInfo[] {
         note: "Only if you turn on discord.guildMembersIntent (Settings) for full member lists and live join/leave events. Otherwise leave it off: names are learned from messages. If the app asks for it and the portal toggle is off, Discord refuses the login and the House bot reconnects without it, with a warning."
       },
       { name: "GUILDS", portalToggle: false, privileged: false, required: true, note: "Requested automatically." },
+      { name: "GUILD_MODERATION", portalToggle: false, privileged: false, required: true, note: "Requested automatically for confirmed server ban/unban notifications." },
       { name: "GUILD_MESSAGES", portalToggle: false, privileged: false, required: true, note: "Requested automatically." },
       { name: "GUILD_MESSAGE_REACTIONS", portalToggle: false, privileged: false, required: true, note: "Requested automatically." },
       { name: "GUILD_MESSAGE_TYPING", portalToggle: false, privileged: false, required: true, note: "Requested automatically (a waifu waits while the person she is about to answer is still typing)." },

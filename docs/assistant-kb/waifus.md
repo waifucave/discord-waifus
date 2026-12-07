@@ -86,3 +86,12 @@ Write the persona as a character sketch: who she is, how she talks, what she car
 relationships to the room. Concrete beats abstract ("burns toast, blames the toaster") — the
 rest grows from live chat. Give each waifu a distinct social role so the room has distinct
 voices.
+
+## Additional waifu management tools
+
+`update_waifu` supports all editable waifu configuration fields. Use `Glossary` to find deferred
+profile sync/status, life compaction, short-term reset, file deletion, wakeup cancellation and review
+notice tools. Reset, deletion, dismissal and copying an existing image from her non-private folders
+to her avatar/banner need an exact confirmation card. Files are bound to their current hash; new
+image uploads use the dashboard, not arbitrary host paths or URLs. Private DM content remains
+unavailable to Norma.

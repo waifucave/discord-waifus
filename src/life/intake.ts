@@ -34,7 +34,8 @@ import { conversationKey, type ConversationRef } from "../orchestration/context/
 import { EMPTY_GUILD_DIRECTORY, renderDiscordMessage } from "../orchestration/context/messageRender.js";
 import type { GuildDirectoryView } from "../orchestration/context/types.js";
 import { updateDmState } from "../orchestration/dm/dmStore.js";
-import { readWaifu, listWaifus } from "../orchestration/stores/config.js";
+import { readWaifu, listWaifus, channelHasWaifus } from "../orchestration/stores/config.js";
+import { withThreadChannels } from "../orchestration/stores/threads.js";
 import { DetectorHistoryFileSchema, type DetectorHistoryEntry } from "../shared/schemas/detector.js";
 import { ServerConfigSchema, type ServerConfig, type WaifuConfig } from "../shared/schemas/domain.js";
 import type { RawDiscordMessage } from "../shared/schemas/discordMessage.js";
@@ -295,15 +296,17 @@ export class Intake {
   /**
    * Her bot is not in the server or can't post in the channel (§39): a room wake would only end in a
    * failed send, and a detector pick of her would take the place of one who could answer. Her
-   * watches still fire there. Unknown (not connected, not cached) counts as able.
+   * watches still fire there. Unknown (not connected, not cached) must not trigger inference.
    */
   private cannotPost(waifu: WaifuConfig, guildId: string, channelId: string): boolean {
-    if (!waifu.botId || this.deps.discord()?.canPost?.({ botId: waifu.botId, guildId, channelId }) !== false) return false;
+    if (!waifu.botId) return true;
+    const access = this.deps.discord()?.canPost?.({ botId: waifu.botId, guildId, channelId });
+    if (access === true) return false;
     const key = `${waifu.id}:${guildId}:${channelId}`;
     if (!this.noPostLogged.has(key)) {
       if (this.noPostLogged.size > 1000) this.noPostLogged.clear();
       this.noPostLogged.add(key);
-      this.deps.logger.info("Life waifu not woken: her bot can't post there", { category: "life", waifuId: waifu.id, guildId, channelId });
+      this.deps.logger.info("Life waifu not woken: her bot can't post there", { category: "life", waifuId: waifu.id, guildId, channelId, access: access === false ? "denied" : "unknown" });
     }
     return true;
   }
@@ -370,6 +373,7 @@ export class Intake {
     const mentionedUsers = new Set(Object.keys(raw.mentions.users));
     const mentionedRoles = new Set(Object.keys(raw.mentions.roles));
     const directWakes: Array<{ waifu: WaifuConfig; wake: Wake }> = [];
+    let directlyAddressed = false;
     const watched = new Set<string>();
     for (const waifu of waifus) {
       const selfIds = await selfAuthorIds(deps.storage, waifu);
@@ -383,7 +387,7 @@ export class Intake {
         at: now.toISOString(),
         ...(input.authorIsWaifu ? { waifuAuthored: true } : {})
       };
-      if (!own && !this.cannotPost(waifu, input.guildId, input.channelId)) {
+      if (!own) {
         const reasons: WakeReason[] = [];
         if (selfIds.some((id) => mentionedUsers.has(id)) || (referenced && selfIds.includes(referenced.authorId))) reasons.push("mention");
         if (waifu.botId && mentionedRoles.size > 0) {
@@ -394,8 +398,13 @@ export class Intake {
         // A mention already says it is for her; her name in the same message adds nothing.
         if (human && !removed && !reasons.includes("mention") && waifu.wakeOnName && this.namesOf(waifu, input.guildId, selfIds).some((name) => wordBoundaryIncludes(text, name))) reasons.push("name");
         if (reasons.length > 0) {
-          const ordered = DIRECT_ORDER.filter((reason) => reasons.includes(reason));
-          directWakes.push({ waifu, wake: { id: newWakeId(), reason: ordered[0]!, ...(ordered.length > 1 ? { reasons: ordered } : {}), ...base } });
+          // A message to a muted/banned waifu is still an explicit address. Do not ask Jev
+          // to reinterpret it as an invitation for another waifu just because she cannot reply.
+          directlyAddressed = true;
+          if (!this.cannotPost(waifu, input.guildId, input.channelId)) {
+            const ordered = DIRECT_ORDER.filter((reason) => reasons.includes(reason));
+            directWakes.push({ waifu, wake: { id: newWakeId(), reason: ordered[0]!, ...(ordered.length > 1 ? { reasons: ordered } : {}), ...base } });
+          }
         }
       }
       const fired = await this.firedWakeups(waifu, {
@@ -425,8 +434,8 @@ export class Intake {
     // in this place: when none of its messages was direct, the detector decides who speaks next (§4.3).
     if (!human) {
       const staggered = await this.routeDirect(input.guildId, directWakes.map((entry) => ({ waifuId: entry.waifu.id, wake: entry.wake })));
-      if (input.authorIsWaifu) this.joinWaifuBurst(input, { raw, placeKey, fromName, preview, direct: directWakes.length > 0, watched });
-      return { staggered, direct: directWakes.length > 0 };
+      if (input.authorIsWaifu) this.joinWaifuBurst(input, { raw, placeKey, fromName, preview, direct: directlyAddressed, watched });
+      return { staggered, direct: directlyAddressed };
     }
     // Every human message joins the place's burst, and its direct wakes wait for it (§4.2). A burst
     // with any direct message in it (before or after the others, M9) never reaches the detector; a
@@ -437,7 +446,7 @@ export class Intake {
     next.messages.push({ id: raw.id, authorId: raw.authorId, fromName, preview });
     // Every human message waits on its burst (fired, its held wakes routed, its detector call answered).
     this.hold(placeKey, raw.id, "burst");
-    if (directWakes.length > 0) {
+    if (directlyAddressed) {
       next.held.push(...directWakes.map((entry) => ({ waifuId: entry.waifu.id, wake: entry.wake })));
       next.direct = true;
       this.lastHumanAt.set(placeKey, raw.createdAt);
@@ -453,7 +462,7 @@ export class Intake {
       this.bursts.delete(placeKey);
       if (done) this.fireBurst(placeKey, done);
     });
-    return { staggered: [], direct: directWakes.length > 0 };
+    return { staggered: [], direct: directlyAddressed };
   }
 
   /**
@@ -594,8 +603,14 @@ export class Intake {
     const now = deps.now();
     const conversation: ConversationRef = { kind: "guild", guildId: burst.guildId, channelId: burst.channelId };
     const server = await this.serverOf(burst.guildId);
-    if (deps.isPaused() || server?.paused) return [];
-    const target = server?.detector?.target ?? deps.config().detector.target;
+    if (deps.isPaused() || !server || server.paused) return [];
+    // A cast can be removed or a thread silenced during the burst debounce. Use the current
+    // effective channel cast, intersected with the burst's original cast (never newly-added waifus).
+    const current = await withThreadChannels(deps.storage, server);
+    const channel = current.channels[burst.channelId];
+    if (!channelHasWaifus(channel)) return [];
+    const currentIds = new Set(channel.enabledWaifuIds ?? []);
+    const target = server.detector?.target ?? deps.config().detector.target;
     const allWaifus = await listWaifus(deps.storage).catch(() => []);
     const waifuAuthors = new Map<string, string>();
     for (const waifu of allWaifus) for (const id of await selfAuthorIds(deps.storage, waifu)) waifuAuthors.set(id, waifu.id);
@@ -603,7 +618,7 @@ export class Intake {
     const authorWaifuId = burst.waifuAuthored && burst.authorId ? waifuAuthors.get(burst.authorId) : undefined;
     if (burst.waifuAuthored && !authorWaifuId) return [];
     // §39: one whose bot can't post here is never offered (nor drawn, nor woken for all).
-    const waifus = (await this.castWaifus(burst.castWaifuIds)).filter(
+    const waifus = (await this.castWaifus(burst.castWaifuIds.filter((id) => currentIds.has(id)))).filter(
       (waifu) => waifu.model && waifu.id !== authorWaifuId && !this.cannotPost(waifu, burst.guildId, burst.channelId)
     );
     if (waifus.length === 0) return [];
@@ -640,8 +655,8 @@ export class Intake {
     }
     // Only the waifus who are around are offered (§24, §38: everyone but one over her daily budget):
     // the others are left out of every choice and the `anyone` draw, and the history says why.
-    const cast: DetectorCastMember[] = [];
-    const around: WaifuConfig[] = [];
+    let cast: DetectorCastMember[] = [];
+    let around: WaifuConfig[] = [];
     const leftOut: Array<{ waifuId: string; why: "budget" }> = [];
     for (const waifu of waifus) {
       if (await this.overBudget(waifu, now)) {
@@ -659,6 +674,20 @@ export class Intake {
     // The chime-in question is only asked while the room's interval allows one (§4.3); after a cast
     // member's burst, while the room has had fewer than CAST_CHIME_IN_MAX since its last human message (§46).
     const chimeAllowed = burst.waifuAuthored ? this.castChimeAllowed(placeKey) : await this.chimeInAllowed(burst.guildId, burst.channelId, placeKey, now);
+    // The history/OCR/budget work above can await I/O. Access may have been revoked meanwhile.
+    // Re-check immediately before the inference request, then let the wake router check again
+    // after the answer or stagger delay. Keep the existing nobody_around budget history semantics.
+    if (around.length > 0) {
+      const latest = await this.serverOf(burst.guildId);
+      if (deps.isPaused() || !latest || latest.paused) return [];
+      const latestChannel = (await withThreadChannels(deps.storage, latest)).channels[burst.channelId];
+      if (!channelHasWaifus(latestChannel)) return [];
+      const latestIds = new Set(latestChannel.enabledWaifuIds ?? []);
+      around = around.filter((waifu) => latestIds.has(waifu.id) && !this.cannotPost(waifu, burst.guildId, burst.channelId));
+      if (around.length === 0 || around.every((waifu) => watched.has(waifu.id))) return [];
+      const ids = new Set(around.map((waifu) => waifu.id));
+      cast = cast.filter((candidate) => ids.has(candidate.waifuId));
+    }
     const question = detectorQuestion({
       target: target || "openai:gpt-6-luna",
       now,

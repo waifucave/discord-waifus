@@ -65,5 +65,5 @@ nudged to join in, like a friend in the group (at most once per channel every 10
 still stay quiet). A waifu's own message that nobody was named
 in also goes to the detector, so another waifu can answer her (never herself). Wakes queue per waifu and she handles them one turn at a time: she reads the conversation,
 may stay quiet, and only what she sends reaches people. There is no bed time or day schedule (she is reachable at any hour); after
-her daily budget, wakes wait; the owner's own wakes always go through. Each turn is limited by the
+her daily budget, ordinary wakes wait; owner nudges and confirmed moderation notices still trigger turns. Each turn is limited by the
 `life.*` settings (sends, places, tool rounds, time).

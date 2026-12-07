@@ -115,6 +115,8 @@ Every route with its one-line purpose and the help topic that explains it (`GET 
 | POST | `/api/servers/:guildId/emojis/refresh` | Refresh a server's emojis. | `server` |
 | GET | `/api/servers/:guildId/members` | A server's cached members. | `server` |
 | POST | `/api/servers/:guildId/members/refresh` | Refresh a server's member list. | `server` |
+| GET | `/api/servers/:guildId/moderation` | Read bounded Discord server moderation information through the House bot. | `server` |
+| POST | `/api/servers/:guildId/moderation` | Confirm an exact Discord moderation action through the House bot. | `server` |
 | GET | `/api/servers/:guildId/roles` | A server's cached roles. | `server` |
 | POST | `/api/servers/:guildId/roles/refresh` | Refresh a server's roles. | `server` |
 | GET | `/api/servers/:guildId/threads` | Threads and forum posts seen in a server. | `channel` |
@@ -128,6 +130,7 @@ Every route with its one-line purpose and the help topic that explains it (`GET 
 | PUT | `/api/waifus/:waifuId` | Change a waifu's settings (partial; revision required). | `waifu` |
 | GET | `/api/waifus/:waifuId/assets/:kind` | Her avatar (pfp) or banner image as saved here, uploaded or imported from her bot (404 when none). | `waifu` |
 | POST | `/api/waifus/:waifuId/assets/banner` | Upload her banner image. | `waifu` |
+| POST | `/api/waifus/:waifuId/assets/from-file` | Confirm a waifu profile image from her non-private files with an exact hash. | `waifu` |
 | POST | `/api/waifus/:waifuId/assets/pfp` | Upload her avatar image. | `waifu` |
 | GET | `/api/waifus/:waifuId/discord-profile` | Her bot's Discord profile sync: wanted username, bio, nicknames and images, pending fields, rate-limit retry time, warnings. | `waifu` |
 | POST | `/api/waifus/:waifuId/discord-profile/sync` | Sync her profile to her bot now (rate-limited fields keep waiting); returns the status. | `waifu` |

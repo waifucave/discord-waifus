@@ -1,5 +1,6 @@
 import {
   AuditLogEvent,
+  ChannelType,
   Client,
   Events,
   GatewayIntentBits,
@@ -266,6 +267,7 @@ describe("DiscordJsGateway client options", () => {
     const houseIntents = new IntentsBitField(house.intents);
     for (const intent of [
       GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildModeration,
       GatewayIntentBits.GuildMessages,
       GatewayIntentBits.GuildMessageReactions,
       GatewayIntentBits.MessageContent
@@ -782,7 +784,9 @@ describe("DiscordJsGateway.canPost (§39)", () => {
       isThread: () => thread,
       permissionsFor: () => ({ has: (flags: bigint[]) => flags.every((flag) => allowed.has(flag)) })
     });
-    const guild = { id: "100", members: { me: { id: "mina-user" } }, channels: { cache: new Map<string, unknown>([["200", channel(false)], ["300", channel(true)]]) } };
+    const privateThread = { ...channel(true), type: ChannelType.PrivateThread, joined: false, archived: false, locked: false };
+    const publicThread = { ...channel(true), type: ChannelType.PublicThread, joined: false, archived: true, locked: true };
+    const guild = { id: "100", members: { me: { id: "mina-user" } }, channels: { cache: new Map<string, unknown>([["200", channel(false)], ["300", channel(true)], ["301", privateThread], ["302", publicThread]]) } };
     const factory: FakeClients["factory"] = (input) => {
       const client = clients.factory(input);
       Object.defineProperty(client, "user", { value: { id: `${input.bot.id}-user` }, configurable: true });
@@ -803,15 +807,111 @@ describe("DiscordJsGateway.canPost (§39)", () => {
     expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "300" })).toBe(false);
     allowed.add(PermissionFlagsBits.SendMessagesInThreads);
     expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "300" })).toBe(true);
+    // Private threads require membership (or Manage Threads); locked archives require Manage Threads.
+    expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "301" })).toBe(false);
+    expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "302" })).toBe(false);
+    privateThread.joined = true;
+    expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "301" })).toBe(true);
+    allowed.add(PermissionFlagsBits.ManageThreads);
+    expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "302" })).toBe(true);
+    allowed.delete(PermissionFlagsBits.ViewChannel);
+    expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "200" })).toBe(false);
+    allowed.add(PermissionFlagsBits.ViewChannel);
     // §41: timed out in that server: no, whatever her permissions say, until it ends.
     let timedOut = true;
     (guild.members.me as { isCommunicationDisabled?: () => boolean }).isCommunicationDisabled = () => timedOut;
     expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "200" })).toBe(false);
+    expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "999" })).toBe(false);
     timedOut = false;
     expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "200" })).toBe(true);
     // A channel it hasn't cached, or a bot that isn't connected: unknown.
     expect(gateway.canPost({ botId: "mina", guildId: "100", channelId: "999" })).toBeUndefined();
     expect(gateway.canPost({ botId: "nobody", guildId: "100", channelId: "200" })).toBeUndefined();
+  });
+});
+
+describe("waifu moderation notices", () => {
+  it("reports confirmed bans once, ignores unrelated members and never guesses bans from removal", async () => {
+    const clients = fakeClients({});
+    const gateway = makeGateway({ house: bot("house"), waifus: [bot("mina", { applicationId: "100000000000000001" })], createClient: clients.factory });
+    await gateway.connect();
+    const house = clients.created.get("house")!;
+    const mina = clients.created.get("mina")!;
+    const guild = { id: "100000000000000002", name: "Test guild" };
+    const ban = { guild, user: { id: "100000000000000001" } };
+    // Confirmed event before runtime subscription survives until it attaches.
+    house.emit(Events.GuildBanAdd, ban as never);
+    const listener = vi.fn();
+    gateway.onWaifuModeration(listener);
+    expect(listener).toHaveBeenCalledExactlyOnceWith({ kind: "banned", botId: "mina", guildId: guild.id, guildName: guild.name });
+    house.emit(Events.GuildBanAdd, ban as never);
+    house.emit(Events.GuildBanAdd, { guild, user: { id: "100000000000000003" } } as never);
+    mina.emit(Events.GuildDelete, guild as never);
+    expect(listener).toHaveBeenCalledTimes(1);
+    house.emit(Events.GuildBanRemove, ban as never);
+    house.emit(Events.GuildBanAdd, ban as never);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it("queues a successful Norma ban immediately and deduplicates the later Discord event", async () => {
+    const clients = fakeClients({});
+    const userId = "100000000000000001", guildId = "100000000000000002";
+    const gateway = makeGateway({ house: bot("house"), waifus: [bot("mina", { applicationId: userId })], createClient: clients.factory });
+    await gateway.connect();
+    const house = clients.created.get("house")!;
+    Object.defineProperty(house, "isReady", { value: () => true, configurable: true });
+    const guild = { id: guildId, name: "Test guild", ownerId: "owner", roles: { fetch: async () => undefined }, members: {
+      fetchMe: async () => ({ id: "house-user", permissions: { has: () => true } }),
+      fetch: async () => ({ id: userId, bannable: true }), ban: vi.fn(async () => undefined)
+    } };
+    (house.guilds as unknown as { fetch: (arg: unknown) => Promise<unknown> }).fetch = async () => guild;
+    const listener = vi.fn();
+    gateway.onWaifuModeration(listener);
+    await gateway.moderateMember({ action: "ban", guildId, userId, reason: "test" });
+    expect(guild.members.ban).toHaveBeenCalledOnce();
+    expect(listener).toHaveBeenCalledExactlyOnceWith({ kind: "banned", botId: "mina", guildId, guildName: guild.name });
+    house.emit(Events.GuildBanAdd, { guild, user: { id: userId } } as never);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a new timeout once and a real send-permission loss only on transitions", async () => {
+    const clients = fakeClients({});
+    const allowed = new Set([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+    const channel = { id: "200", name: "general", isTextBased: () => true, isThread: () => false, permissionsFor: () => ({ has: (flags: bigint[]) => flags.every((flag) => allowed.has(flag)) }) };
+    const member = { id: "mina-user", roles: { cache: new Map() }, communicationDisabledUntilTimestamp: null as number | null, isCommunicationDisabled: () => (member.communicationDisabledUntilTimestamp ?? 0) > Date.now(), guild: undefined as unknown };
+    const guild = { id: "100", name: "Test guild", members: { me: member }, channels: { cache: new Map([[channel.id, channel]]) } };
+    member.guild = guild;
+    Object.assign(channel, { guild });
+    const factory: FakeClients["factory"] = (input) => {
+      const client = clients.factory(input);
+      Object.defineProperty(client, "user", { value: { id: `${input.bot.id}-user` }, configurable: true });
+      Object.defineProperty(client, "isReady", { value: () => true, configurable: true });
+      if (input.bot.id === "mina") (client.guilds.cache as unknown as Map<string, unknown>).set(guild.id, guild);
+      return client;
+    };
+    const gateway = makeGateway({ house: bot("house"), waifus: [bot("mina")], createClient: factory });
+    await gateway.connect();
+    const listener = vi.fn();
+    gateway.onWaifuModeration(listener);
+    expect(listener).not.toHaveBeenCalled();
+    const mina = clients.created.get("mina")!;
+    member.communicationDisabledUntilTimestamp = Date.now() + 60_000;
+    mina.emit(Events.GuildMemberUpdate, member as never, member as never);
+    mina.emit(Events.GuildMemberUpdate, member as never, member as never);
+    expect(listener).toHaveBeenCalledExactlyOnceWith({ kind: "timed_out", botId: "mina", guildId: guild.id, guildName: guild.name, until: new Date(member.communicationDisabledUntilTimestamp).toISOString() });
+    // Clearing timeout isn't another restriction and restores the send baseline.
+    member.communicationDisabledUntilTimestamp = null;
+    mina.emit(Events.GuildMemberUpdate, member as never, member as never);
+    allowed.delete(PermissionFlagsBits.SendMessages);
+    mina.emit(Events.ChannelUpdate, channel as never, channel as never);
+    mina.emit(Events.ChannelUpdate, channel as never, channel as never);
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenLastCalledWith({ kind: "text_muted", botId: "mina", guildId: guild.id, guildName: guild.name, channelId: channel.id, channelName: channel.name });
+    allowed.add(PermissionFlagsBits.SendMessages);
+    mina.emit(Events.ChannelUpdate, channel as never, channel as never);
+    allowed.delete(PermissionFlagsBits.SendMessages);
+    mina.emit(Events.GuildRoleUpdate, {} as never, { guild } as never);
+    expect(listener).toHaveBeenCalledTimes(3);
   });
 });
 

@@ -4,6 +4,7 @@
 import type { ProviderEvent, TurnRequest } from "@yanlinglabs/winter-provider-runtime";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ModerationInput, ModerationResult, ModerationQuery, ModerationQueryResult } from "../src/discord/moderation.js";
 import { createDiscordNorma, DISCORD_NORMA_CARD_REFUSAL, DISCORD_NORMA_IDLE_MS } from "../src/api/assistant/discordNorma.js";
 import { dispatchInternal } from "../src/api/internalDispatch.js";
 import { LOCAL_REQUEST_PRINCIPAL } from "../src/api/requestPrincipal.js";
@@ -172,6 +173,54 @@ describe("/norma: what she can't do from Discord (§36)", () => {
   });
 });
 
+describe("/norma moderation", () => {
+  const guildId = "100000000000000001";
+  const input = { guildId, userId: OTHER, reason: "Repeated spam" };
+
+  it("requires both lists, binds the operation to the latest explicit command and uses the user's reason", async () => {
+    const w = await setup([
+      () => toolCallTurn("Glossary", { query: "ban_member", type: "tool", maxResults: 1 }), () => toolCallTurn("ban_member", input), () => textTurn("not authorized"),
+      () => toolCallTurn("Glossary", { query: "ban_member", type: "tool", maxResults: 1 }), () => toolCallTurn("ban_member", { ...input, reason: "model changed reason" }), () => textTurn("done"),
+      () => toolCallTurn("Glossary", { query: "unban_member", type: "tool", maxResults: 1 }), () => toolCallTurn("unban_member", input), () => textTurn("not authorized"),
+      () => toolCallTurn("Glossary", { query: "unban_member", type: "tool", maxResults: 1 }), () => toolCallTurn("unban_member", { ...input, guildId: "100000000000000002" }), () => textTurn("wrong guild")
+    ], { allowed: [ALLOWED] });
+    const moderate = vi.fn(async (requested: ModerationInput, _requester: string): Promise<ModerationResult> => ({
+      status: requested.action === "ban" ? "banned" : "unbanned", guildId: requested.guildId, userId: "userId" in requested ? requested.userId : undefined
+    }));
+    const ask = createDiscordNorma(w.app, { dataRoot: w.root, modelClient: w.modelClient, moderate });
+    const command = { userId: ALLOWED, guildId, text: `ban <@${OTHER}> Repeated spam` };
+    await ask(command);
+    expect(moderate).not.toHaveBeenCalled();
+    expect(lastUserText(w.adapter.calls[2]!.request)).toContain("Who can moderate");
+    await updateAppConfig(w.root, { permissions: { normaModeration: [ALLOWED] } });
+    expect((await loadAppConfig(w.root)).permissions).toEqual({ norma: [ALLOWED], normaModeration: [ALLOWED] });
+    await ask(command);
+    expect(moderate).toHaveBeenCalledExactlyOnceWith({ ...input, action: "ban" }, ALLOWED);
+    await ask({ ...command, text: "What did we just do?" });
+    await ask({ ...command, text: `unban ${OTHER} Repeated spam` });
+    expect(moderate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("/norma deferred moderation lookups", () => {
+  it("requires both permission lists and prevents cross-server reads", async () => {
+    const guildId = "100000000000000001";
+    const lookup = { guildId, userId: OTHER };
+    const search = () => toolCallTurn("Glossary", { query: "get_server_member", type: "tool", maxResults: 1 });
+    const w = await setup([search, () => toolCallTurn("get_server_member", lookup), () => textTurn("denied"), search, () => toolCallTurn("get_server_member", lookup), () => textTurn("ok"), search, () => toolCallTurn("get_server_member", { ...lookup, guildId: "100000000000000002" }), () => textTurn("denied")], { allowed: [ALLOWED] });
+    const readModeration = vi.fn(async (query: ModerationQuery, _requester: string): Promise<ModerationQueryResult> => ({ guildId: query.guildId, data: { userId: OTHER } }));
+    const ask = createDiscordNorma(w.app, { dataRoot: w.root, modelClient: w.modelClient, readModeration });
+    const request = { userId: ALLOWED, guildId, text: "find this member" };
+    await ask(request);
+    expect(readModeration).not.toHaveBeenCalled();
+    await updateAppConfig(w.root, { permissions: { normaModeration: [ALLOWED] } });
+    await ask(request);
+    expect(readModeration).toHaveBeenCalledExactlyOnceWith({ ...lookup, action: "get_member" }, ALLOWED);
+    await ask(request);
+    expect(readModeration).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("/norma in the cast runtime (§36)", () => {
   it("answers with askNorma's text, and asks for words when there are none", async () => {
     const respond = vi.fn(async () => undefined);
@@ -179,7 +228,7 @@ describe("/norma in the cast runtime (§36)", () => {
     const handle = CastRuntime.prototype.handleNormaCommand;
     const self = { options: { askNorma, logger: { info: vi.fn() } } } as unknown as CastRuntime;
     await handle.call(self, { guildId: "1", channelId: "2", userId: ALLOWED, text: "hi", respond });
-    expect(askNorma).toHaveBeenCalledWith({ userId: ALLOWED, text: "hi" });
+    expect(askNorma).toHaveBeenCalledWith({ userId: ALLOWED, guildId: "1", text: "hi" });
     expect(respond).toHaveBeenLastCalledWith("done");
     await handle.call(self, { guildId: "1", channelId: "2", userId: ALLOWED, text: "", respond });
     expect(respond).toHaveBeenLastCalledWith("Tell Norma something: /norma <text>.");

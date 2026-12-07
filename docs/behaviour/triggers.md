@@ -2,7 +2,7 @@
 
 Every wake has a reason (`WakeReasonSchema` in `src/shared/schemas/life.ts`): `mention`, `name`,
 `role`, `everyone`, `watch`, `watch_timeout`, `dm`, `detector`, `reminder`, `plan`, `wakeup_error`, `morning`,
-`owner`, `followup`. Wakes are produced by intake (Discord messages), the scheduler (her files) and
+`owner`, `moderation`, `followup`. Wakes are produced by intake (Discord messages), the scheduler (her files) and
 the owner, then pass the wake router's guards and land in her queue
 ([life-and-turns.md](life-and-turns.md)).
 
@@ -10,7 +10,7 @@ the owner, then pass the wake router's guards and land in her queue
 
 - Only a waifu that is **enabled** and has **her own bot** (`botId`). Without a bot nothing wakes
   her, not even an owner wake (`src/life/intake.ts` `castWaifus`; `src/life/wakeRouter.ts`
-  `routeNow`: `if (!waifu?.enabled || !waifu.botId) return "dropped"`).
+  `routeNow`: `if (!waifu?.enabled || !waifu.botId) return "dropped"`). A confirmed moderation notice is persisted separately even if she is paused or disabled, for her next enabled turn.
 - Room messages reach intake only from a channel that has an enabled waifu cast (or a thread
   inheriting one), in a server that is not paused, while the app is not paused. Messages from bots
   that are not one of our waifu bots are ignored (`src/orchestration/runtime.ts`
@@ -37,6 +37,7 @@ the owner, then pass the wake router's guards and land in her queue
 | `detector` | Jev picked her for a burst nobody was addressed in (`waifu_<i>`, the `anyone` draw, `all`), or picked her to chime in. See [detector.md](detector.md). | After the burst and the detector call | `Intake.runDetector` |
 | `morning` | The batch of what waited while she was over her daily budget, released once she is under it again (the reason kept its name from her morning, §38); also releases what a 3.8 queue deferred for her bed time, at the first tick. Enqueued directly, not through the router. See [reachability-and-budget.md](reachability-and-budget.md). | Scheduler | `Scheduler.releaseDeferred` |
 | `owner` | `/wake` (Discord), the dashboard's Wake button, `waifus wake`, `POST /api/waifus/:id/wake`, the assistant's `wake_waifu`. Note ≤ 500 characters, shown as `- nudge · "<note>"`. | At once | `LivingCast.ownerWake` |
+| `moderation` | A confirmed server ban, native timeout (including its expiry), or previously permitted cast channel's effective text send permission becoming denied. Internal notification, no channel place or outgoing Discord message; stored even if paused/disabled, actively poked when observed, and exempt from daily budget. | Next available turn | `DiscordJsGateway.onWaifuModeration`, `CastRuntime.handleWaifuModeration`, `LivingCast.moderationNotice` |
 | `free` | Free time (§46): `life.freeTimePerDay` moments a day (default 3, 0 = off) between 10:00 and 23:00 local, one at a random point in each equal part of the window (a hash of her id and the day). The newest moment that came wakes her when it is at most 30 minutes late, she is idle with nothing queued, her last turn ended 45+ minutes ago and she is under budget; otherwise it is skipped. Only with a bot and a model. Line: `- free time · nothing needs you right now · your rooms: <handle> (last message 12 min ago), …` (rooms and threads, never DMs, at most 6, the most recently active first). | Scheduler | `Scheduler.freeTime`, `src/life/freeTime.ts` |
 | follow-up | Not a queued wake: a turn that failed with a model error gets one follow-up turn 60 s later. | Life loop | `Life.failTurn` |
 
@@ -126,8 +127,8 @@ Details:
   `/wake` does the same during a reload and says so (`wakeQueue.ts` `queueOwnerWakeOffline`,
   [owner-controls.md](owner-controls.md)).
 - Guard 5 is checked again when a turn starts (queued wakes from before the budget ran out move to
-  `deferred`, except the owner's) and after every model call of a running turn (the turn ends with
-  `[system] turn ended: daily budget reached`, unless it has an owner wake). Her spend counts every
+  `deferred`, except owner and confirmed moderation wakes) and after every model call of a running turn (the turn ends with
+  `[system] turn ended: daily budget reached`, unless it has an owner or moderation wake). Ordinary queued wakes remain deferred when a moderation notice triggers an over-budget turn. Her spend counts every
   ledger line with her waifu id (life, compaction, dream/maintenance, web digests) for the host's
   local day; detector calls are not hers (`src/life/budget.ts` `DailyCost`).
 - A deferred batch is never released while she is over budget (`Scheduler.releaseDeferred`); one a

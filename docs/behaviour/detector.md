@@ -14,7 +14,9 @@ Code: `src/life/intake.ts` `Intake.runDetector`; question, answer and draw in
 - A **waifu's own burst** (her lines in one place, 1.5 s quiet) fires and none of her lines was
   direct: the detector decides who speaks next. She is never a candidate for her own burst.
 - Not when the app or the server is paused, when the forget records are unreadable (fails closed),
-  or when every candidate was already woken by a watch for this burst (one wake per message).
+  when the current room has no enabled cast or no confirmed send-capable cast member, or when every
+  candidate was already woken by a watch for this burst (one wake per message). A direct address
+  to an unavailable/muted waifu still suppresses Jev rather than being handed to another waifu.
 - DMs never go to the detector.
 
 ## Model and target
@@ -79,9 +81,14 @@ A JSON state (`detectorQuestion`; golden `tests/golden/__snapshots__/detector-st
 - Candidates are capped at 6 for Laya targets, 16 otherwise (`DETECTOR_MAX_CAST`).
 - A waifu whose bot is not in the server, is timed out there (§41), or can't view the channel and
   send there (Send Messages in Threads for a thread), is never a candidate, never drawn and never woken for `all` (§39,
-  `DiscordJsGateway.canPost`; unknown counts as able). Her mentions, name and `@everyone` don't
-  wake her there either; her watches still fire. Logged once per place: `Life waifu not woken: her
-  bot can't post there`.
+  `DiscordJsGateway.canPost`). Private threads additionally need membership or Manage Threads; a
+  locked archived thread needs Manage Threads. An unknown access result (disconnected bot, missing
+  cache or unavailable guild) is excluded, not assumed able. If no one is confirmed reachable,
+  Jev and its fallback never run. Access and the current cast are checked at burst flush and again
+  before inference; they are checked again before routing a detector/direct wake, including after
+  a stagger delay. Mentions, name and `@everyone` do not wake her there either; her explicit watches
+  retain their existing behavior. Logged once per place: `Life waifu not woken: her bot can't post
+  there` (access denied or unknown).
 
 ## Choices
 

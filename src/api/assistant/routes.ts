@@ -337,7 +337,9 @@ async function executeAssistantAction(
   return {
     receipt: {
       status: "completed",
-      message: actionReceiptMessage(action.category),
+      message: action.category === "waifu_life_reset" && response.json<{ deferred?: boolean }>().deferred === true
+        ? "The life reset was accepted and will take effect after the current turn."
+        : actionReceiptMessage(action.category),
       resourceId: action.resource.identifier
     }
   };
@@ -391,7 +393,26 @@ function actionReceiptMessage(category: string): string {
   if (category === "people_forget") return "The user was forgotten.";
   if (category === "dm_forget") return "The DM conversation was forgotten.";
   if (category === "app_config_host") return "The host settings were changed.";
+  if (category === "discord_ban") return "The Discord member was banned.";
+  if (category === "discord_unban") return "The Discord user was unbanned.";
+  if (category === "discord_kick") return "The Discord member was kicked.";
+  if (category === "discord_timeout") return "The Discord timeout was applied.";
+  if (category === "discord_clear_timeout") return "The Discord timeout was cleared.";
+  if (category === "discord_add_role") return "The Discord role was assigned.";
+  if (category === "discord_remove_role") return "The Discord role was removed.";
+  if (category === "discord_set_nickname" || category === "discord_clear_nickname") return "The server nickname was changed.";
+  if (category === "discord_delete_message" || category === "discord_delete_messages") return "The confirmed message deletion completed.";
+  if (category === "discord_slowmode") return "The slowmode setting was changed.";
+  if (category === "discord_lock_channel") return "The everyone-role Send Messages permission was denied.";
+  if (category === "discord_unlock_channel") return "The explicit everyone-role Send Messages deny was cleared.";
+  if (category === "discord_lock_thread" || category === "discord_unlock_thread") return "The thread lock setting was changed.";
+  if (category === "discord_archive_thread" || category === "discord_unarchive_thread") return "The thread archive setting was changed.";
   if (category === "waifu_file_write") return "The file was saved.";
+  if (category === "waifu_file_delete") return "The confirmed file was deleted.";
+  if (category === "waifu_profile_image") return "The profile image was saved; Discord sync may still be pending or rate-limited.";
+  if (category === "waifu_life_reset") return "The waifu's short-term life context was reset.";
+  if (category === "waifu_wakeup_remove") return "The wakeup was removed.";
+  if (category === "waifu_review_dismiss") return "The review notice was dismissed.";
   return "The confirmed assistant action completed.";
 }
 

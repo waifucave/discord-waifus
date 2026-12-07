@@ -25,6 +25,8 @@ import { PermissionWarningTracker } from "./permissionWarnings.js";
 import { ChannelAccessSync } from "./channelAccess.js";
 import { conversationDirPath, conversationKey, type ConversationRef } from "./context/keys.js";
 import { EMPTY_GUILD_DIRECTORY, renderDiscordMessage } from "./context/messageRender.js";
+import type { WaifuModerationEvent } from "../discord/client.js";
+import type { ModerationInput, ModerationResult, ModerationQuery, ModerationQueryResult } from "../discord/moderation.js";
 import type { CastRuntimeOptions } from "./runtimeShared.js";
 import { channelHasWaifus, ensureChannelConfig, ensureServer, isKnownWaifuAuthor, readDiscordBotsFile, syncGuilds, listWaifus } from "./stores/config.js";
 import { noteActiveChatParticipant } from "./stores/participants.js";
@@ -155,6 +157,9 @@ export class CastRuntime {
       this.conversations.onEvent((event) => this.cast.onCacheEvent(event, (guildId, channelId) => this.castOf(guildId, channelId))),
       // Bot roles: replaced from the bot's own member updates, refetched after role changes (§10.2).
       discord.onBotRolesChange?.((event) => this.cast.botRoles.set(event.guildId, event.botId, event.roleIds)),
+      discord.onWaifuModeration?.((event) => {
+        this.runBackground("Discord moderation notification failed", { botId: event.botId, guildId: event.guildId, kind: event.kind }, () => this.handleWaifuModeration(event));
+      }),
       discord.onDirectoryEvent?.((event) => {
         if (event.type === "roleUpsert" || event.type === "roleDelete" || event.type === "guildDelete") this.cast.onRolesChanged(event.guildId);
         else if (event.type === "memberUpsert" && (discord.ownAuthorIds?.() ?? []).includes(event.member.userId)) this.cast.onRolesChanged(event.guildId);
@@ -598,12 +603,37 @@ export class CastRuntime {
 
   /** `/print system_prompt|notes|life <waifu> [private]` (§10.4), only to the owner; DM content only with `private`. */
   /** §36: `/norma <text>`. Who may use it, and Norma's run, are `askNorma`'s (the API side). */
+  async handleWaifuModeration(event: WaifuModerationEvent): Promise<void> {
+    // Only the affected character learns about it, without any place key or Discord send.
+    const waifus = (await listWaifus(this.options.storage)).filter((waifu) => waifu.botId === event.botId);
+    const name = (value: string | undefined, fallback: string) => (value ?? fallback).replace(/[\x00-\x1F\x7F]/g, " ").slice(0, 100);
+    const server = `${name(event.guildName, event.guildId)} (${event.guildId})`;
+    const roomCast = event.kind === "text_muted" ? new Set(await this.castOf(event.guildId, event.channelId)) : undefined;
+    const note = event.kind === "banned" ? `You were banned from Discord server ${server}. You can no longer participate there. Respect the restriction.`
+      : event.kind === "timed_out" ? `You were timed out (muted) in Discord server ${server} until ${event.until}. Do not try to post there during the restriction.`
+      : `Your permission to send messages in #${name(event.channelName, event.channelId)} (${event.channelId}) on ${server} was removed. You are muted there until permission is restored.`;
+    for (const waifu of waifus) {
+      if (roomCast && !roomCast.has(waifu.id)) continue;
+      await this.cast.moderationNotice(waifu.id, note);
+    }
+  }
+
+  async moderateMember(input: ModerationInput, requesterId?: string): Promise<ModerationResult> {
+    if (this.stopping || !this.options.discord.moderateMember) throw new Error("Discord moderation is unavailable.");
+    return this.options.discord.moderateMember(input, requesterId);
+  }
+
+  async readModeration(input: ModerationQuery, requesterId?: string): Promise<ModerationQueryResult> {
+    if (this.stopping || !this.options.discord.readModeration) throw new Error("Discord moderation is unavailable.");
+    return this.options.discord.readModeration(input, requesterId);
+  }
+
   async handleNormaCommand(event: DiscordNormaCommandEvent): Promise<void> {
     if (!event.text) return event.respond("Tell Norma something: /norma <text>.");
     const ask = this.options.askNorma;
     if (!ask) return event.respond("Norma isn't available on this host.");
     this.options.logger.info("Norma asked from Discord", { guildId: event.guildId, channelId: event.channelId, userId: event.userId });
-    await event.respond(await ask({ userId: event.userId, text: event.text }));
+    await event.respond(await ask({ userId: event.userId, guildId: event.guildId, text: event.text }));
   }
 
   async handlePrintCommand(event: DiscordPrintCommandEvent): Promise<void> {

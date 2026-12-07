@@ -27,7 +27,7 @@ an update restart no turn starts and she retries after 30 s (`SEALED_RETRY_MS`).
 A turn does not start (wakes stay queued) when: the app is paused; she is disabled; she has no
 model the catalog offers (warned once, `"Life has no offered model; wakes stay queued"`); her
 provider is in a quota/billing cooldown (she is poked again when it ends); or the update seal is on.
-When her daily budget is spent, every queued wake except the owner's moves to `deferred` (reason
+When her daily budget is spent, every queued wake except owner nudges and confirmed moderation notices moves to `deferred` (reason
 `budget`) and nothing starts (`Life.turn`, `deferImmediate`).
 
 ## The turn loop
@@ -51,7 +51,7 @@ Source: `Life.turn`, `Life.rounds`, `Life.runTools` in `src/life/lifeLoop.ts`.
   - wall time `life.maxTurnMs` (default 180 s) → `max turn time`;
   - the same set of calls failing in every result, three rounds in a row → `the same call kept failing`
     (`MAX_FAILED_REPEATS` 2 repeats after the first);
-  - her daily budget reached by this turn's spend (not for a turn with an owner wake) →
+  - her daily budget reached by this turn's spend (not for a turn with an owner or moderation wake) →
     `daily budget reached`.
 - **Unknown tools** answer `there is no tool called <name>`; a tool that throws answers
   `something went wrong`. Errors are `is_error` results; nothing ends the turn by itself.

@@ -53,7 +53,7 @@ import type { KeyedMutex, Semaphore } from "./sync.js";
 import { lifeTool } from "./tools/index.js";
 import { streamedPlace, TypingKeeper } from "./typing.js";
 import { toolError, type ToolOutput, type TurnScratch } from "./tools/types.js";
-import { deferImmediate, DIRECT_REASONS, peekImmediate, pendingWakeCount, requeueWakes, takeWakes } from "./wakeQueue.js";
+import { deferImmediate, DIRECT_REASONS, isBudgetExemptWake, peekImmediate, pendingWakeCount, requeueWakes, takeWakes } from "./wakeQueue.js";
 import type { DailyCost } from "./budget.js";
 import { readDmFloor } from "../orchestration/dm/dmStore.js";
 import { compareIds } from "../discord/rawMessage.js";
@@ -627,10 +627,10 @@ export class Life {
       return "idle";
     }
     // Her daily budget is spent (wakes queued before it ran out, or a batch released over it): every
-    // wake but the owner's waits for her next local day, like guard 5 (§4.4).
+    // ordinary wake waits for her next local day; owner and moderation wakes still trigger a turn.
     const budgetLeftUsd = await this.budgetLeft(waifu);
     if (budgetLeftUsd !== undefined && budgetLeftUsd <= 0) {
-      const kept = await deferImmediate(deps.storage, this.waifuId, deps.now(), (wake) => wake.reason === "owner");
+      const kept = await deferImmediate(deps.storage, this.waifuId, deps.now(), isBudgetExemptWake);
       if (kept === 0) {
         deps.logger.info("Life daily budget reached; wakes deferred", { category: "life", waifuId: this.waifuId });
         return "idle";
@@ -801,8 +801,8 @@ export class Life {
     const config = () => deps.config();
     // Recomputed each time: a direct wake folded in mid-turn counts too (review I1).
     const direct = () => run.wakes.some((wake) => (wake.reasons ?? [wake.reason]).some((reason) => DIRECT_REASONS.has(reason)));
-    // Her daily budget ran out during this turn (owner wakes are exempt, like guard 5).
-    const overBudget = () => run.budgetLeftUsd !== undefined && !run.wakes.some((wake) => wake.reason === "owner") && run.spentUsd >= run.budgetLeftUsd;
+    // Her daily budget ran out during this turn (owner and moderation wakes are exempt).
+    const overBudget = () => run.budgetLeftUsd !== undefined && !run.wakes.some(isBudgetExemptWake) && run.spentUsd >= run.budgetLeftUsd;
     let unsentChecked = false;
     let rounds = 0;
     let badRequests = 0;

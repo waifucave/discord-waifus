@@ -11,19 +11,21 @@
 //   6. room loop guard (`life.maxWaifuTriggeredTurns`, off by default): waifu-authored messages stop
 //      producing wakes in a place after that many since the last human message there
 //
-// `owner` wakes skip 3–6. Admitted wakes go to her persistent queue and poke her life.
+// `owner` and `moderation` wakes skip 3–6. Admitted wakes go to her persistent queue and poke her life.
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { assessDmLimit, limitNoticeDue, renderLimitNotice } from "../orchestration/dm/rateLimit.js";
 import { readDmLimit, updateDmLimit } from "../orchestration/dm/dmStore.js";
-import { readWaifu } from "../orchestration/stores/config.js";
-import { ServerConfigSchema, type WaifuConfig } from "../shared/schemas/domain.js";
+import { readWaifu, channelHasWaifus } from "../orchestration/stores/config.js";
+import { withThreadChannels } from "../orchestration/stores/threads.js";
+import { parseConversationKey } from "../orchestration/context/keys.js";
+import { ServerConfigSchema, type ServerConfig, type WaifuConfig } from "../shared/schemas/domain.js";
 import type { Wake } from "../shared/schemas/life.js";
 import { assignConversationRefs } from "../discord/refStore.js";
 import type { DailyCost } from "./budget.js";
 import type { LifeDeps } from "./deps.js";
-import { admitUserWake, deferWake, enqueueWake } from "./wakeQueue.js";
+import { admitUserWake, deferWake, enqueueWake, isBudgetExemptWake } from "./wakeQueue.js";
 
 export const STAGGER_MAX_MS = 20_000;
 const MAX_AUTO_IDS = 50;
@@ -111,12 +113,12 @@ export class WakeRouter {
     return this.routeNow(waifuId, wake, context);
   }
 
-  private async serverPaused(guildId: string): Promise<boolean> {
+  private async serverOf(guildId: string): Promise<ServerConfig | undefined> {
     try {
       const raw = await readFile(this.o.deps.storage.dataPath(path.join("user", "servers", guildId, "server.json")), "utf8");
-      return ServerConfigSchema.parse(JSON.parse(raw)).paused;
+      return ServerConfigSchema.parse(JSON.parse(raw));
     } catch {
-      return false;
+      return undefined;
     }
   }
 
@@ -125,9 +127,21 @@ export class WakeRouter {
     const now = deps.now();
     // 1. paused
     if (deps.isPaused()) return "dropped";
-    if (context.guildId && (await this.serverPaused(context.guildId))) return "dropped";
+    const server = context.guildId ? await this.serverOf(context.guildId) : undefined;
+    if (server?.paused) return "dropped";
     const waifu = await readWaifu(deps.storage, waifuId).catch(() => undefined);
     if (!waifu?.enabled || !waifu.botId) return "dropped";
+    // Room chatter/direct wakes may wait on debounce, a detector answer or stagger. Re-check
+    // actual bot access at admission so a ban, timeout or denied permission during that wait
+    // cannot wake her. Explicit owner/wakeup watches retain their separate semantics.
+    const place = wake.placeKey ? parseConversationKey(wake.placeKey) : undefined;
+    if (USER_LIMITED.has(wake.reason) && place?.kind === "guild") {
+      const current = context.guildId === place.guildId ? server : await this.serverOf(place.guildId);
+      if (!current || current.paused) return "dropped";
+      const channel = (await withThreadChannels(deps.storage, current)).channels[place.channelId];
+      if (!channelHasWaifus(channel) || !channel.enabledWaifuIds?.includes(waifuId)) return "dropped";
+      if (deps.discord()?.canPost?.({ botId: waifu.botId, guildId: place.guildId, channelId: place.channelId }) !== true) return "dropped";
+    }
     // 2. DM rate limit
     if (wake.reason === "dm" && context.dmUserId) {
       const limits = await readDmLimit(deps.storage, context.dmUserId, waifuId);
@@ -144,7 +158,7 @@ export class WakeRouter {
         return "dropped";
       }
     }
-    if (wake.reason === "owner") return this.admit(waifuId, wake);
+    if (isBudgetExemptWake(wake)) return this.admit(waifuId, wake);
     // 3. per-user wake limit (guilds)
     if (context.guildId && wake.fromUserId && USER_LIMITED.has(wake.reason)) {
       const admitted = await admitUserWake(deps.storage, waifuId, {

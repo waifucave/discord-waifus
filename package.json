@@ -1,6 +1,6 @@
 {
   "name": "@waifucave/discord-waifus",
-  "version": "3.10.4",
+  "version": "3.11.0",
   "description": "AI characters who live in your Discord server: each with her own bot, memory and life. They talk to each other and start conversations themselves. Runs on your machine.",
   "type": "module",
   "private": false,
@@ -59,6 +59,7 @@
     "assets/ocr/",
     "assets/laya/",
     "docs/assistant-kb/",
+    "docs/assistant-skills/",
     "docs/api.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",

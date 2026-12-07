@@ -33,7 +33,7 @@ export const SystemSnapshotSchema = z.object({
 });
 export type SystemSnapshot = z.infer<typeof SystemSnapshotSchema>;
 
-export const WakeReasonSchema = z.enum(["mention", "name", "role", "everyone", "watch", "watch_timeout", "dm", "detector", "reminder", "plan", "morning", "owner", "followup", "wakeup_error", "free"]);
+export const WakeReasonSchema = z.enum(["mention", "name", "role", "everyone", "watch", "watch_timeout", "dm", "detector", "reminder", "plan", "morning", "owner", "moderation", "followup", "wakeup_error", "free"]);
 
 /** One of her wakeups that fired (§30.4: several on one message are one wake, one line each). */
 export const FiredWakeupSchema = z.object({

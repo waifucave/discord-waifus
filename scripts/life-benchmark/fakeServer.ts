@@ -123,6 +123,12 @@ export class FakeServer implements DiscordGatewayFacade {
     for (const listener of this.conversationListeners) listener(event);
   }
 
+  /** The simulated bot can post only in its scenario's configured rooms. Real intake now
+   * requires positive access, rather than assuming an unknown gateway permits posting. */
+  canPost(input: { botId: string; guildId: string; channelId: string }): boolean {
+    return input.botId === this.o.botConfigId && input.guildId === this.o.guild?.id && this.o.guild.channels.some((channel) => channel.id === input.channelId);
+  }
+
   guildRef(channelId: string): ConversationRef {
     if (!this.o.guild) throw new Error("The scenario has no server.");
     return { kind: "guild", guildId: this.o.guild.id, channelId };

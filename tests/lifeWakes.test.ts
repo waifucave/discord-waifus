@@ -10,6 +10,7 @@ import { newWakeId, withDeferred } from "../src/life/wakeQueue.js";
 import { updateDmLimit } from "../src/orchestration/dm/dmStore.js";
 import { DetectorHistoryFileSchema } from "../src/shared/schemas/detector.js";
 import type { RawDiscordMessage } from "../src/shared/schemas/discordMessage.js";
+import { CastRuntime } from "../src/orchestration/runtime.js";
 import { ServerConfigSchema } from "../src/shared/schemas/domain.js";
 import {
   ELLA_BOT,
@@ -91,6 +92,33 @@ async function reasons(w: LifeWorld, waifuId: string): Promise<string[]> {
 }
 
 const asMina = { authorId: MINA_BOT, authorName: "Mina", bot: true };
+
+describe("internal moderation notifications", () => {
+  it("queues notices exclusively for the affected waifu, as an internal wake without a place", async () => {
+    const w = await world();
+    const runtime = { options: { storage: w.storage }, cast: w.cast, castOf: async (_guild: string, channel: string) => channel === CHANNEL ? ["ella"] : [] } as unknown as CastRuntime;
+    const handle = CastRuntime.prototype.handleWaifuModeration;
+    await handle.call(runtime, { kind: "banned", botId: "ella-bot", guildId: GUILD, guildName: "Bake club" });
+    await handle.call(runtime, { kind: "timed_out", botId: "ella-bot", guildId: GUILD, guildName: "Bake club", until: "2026-12-07T13:00:00.000Z" });
+    await handle.call(runtime, { kind: "text_muted", botId: "ella-bot", guildId: GUILD, guildName: "Bake club", channelId: CHANNEL, channelName: "general" });
+    await handle.call(runtime, { kind: "text_muted", botId: "mina-bot", guildId: GUILD, channelId: CHANNEL }); // not cast in the affected channel
+    const wakes = (await queued(w, "ella")).immediate;
+    expect(wakes.map((wake) => wake.reason)).toEqual(["moderation", "moderation", "moderation"]);
+    expect(wakes.every((wake) => !wake.placeKey)).toBe(true);
+    expect(await reasons(w, "mina")).toEqual([]);
+    expect(w.discord.sent).toEqual([]);
+    expect(wakes[0]!.note).toContain("banned from Discord server Bake club");
+    expect(wakes[1]!.note).toContain("2026-12-07T13:00:00.000Z");
+    expect(wakes[2]!.note).toContain("send messages in #general");
+    const view = { handle: (key: string) => key, unread: () => undefined, timeZone: "UTC" };
+    const rendered = renderNotifications({ wakes }, view);
+    expect(rendered).toContain("<moderation-notification>");
+    expect(rendered).toContain("You were banned");
+    const deferred = withDeferred((await queued(w, "mina")), wakes[0]!, w.clock.now());
+    expect(deferred.deferred.items).toContainEqual(wakes[0]);
+    expect(morningBatch({ since: w.clock.now(), until: w.clock.now(), places: [], items: deferred.deferred.items }, view).join("\n")).toContain("You were banned");
+  });
+});
 
 describe("wake reasons (§4.1, §4.2)", () => {
   it("mention, reply-to-her, role, @everyone and her name; other waifus are not woken", async () => {
@@ -963,10 +991,102 @@ describe("Jev only sees who is around (§24, §38)", () => {
     // Her name or a mention there wakes nobody either: she couldn't answer.
     await say(w, `Mina? <@${MINA_BOT}>`, { mentions: { [MINA_BOT]: "Mina" } });
     expect(await reasons(w, "mina")).toEqual([]);
+    expect(w.detector.calls).toHaveLength(1); // Explicitly addressed to the muted bot, not Jev.
+    expect(await reasons(w, "ella")).toEqual(["detector"]);
     // Once her bot can post there, she is back.
     w.discord.noPost.clear();
     await say(w, `<@${MINA_BOT}> now?`, { mentions: { [MINA_BOT]: "Mina" } });
     expect(await reasons(w, "mina")).toEqual(["mention"]);
+  });
+
+  it.each(["denied", "unknown", "mixed"] as const)("doesn't call Jev or its fallback when all room permissions are %s", async (access) => {
+    const w = await world();
+    if (access === "denied" || access === "mixed") w.discord.noPost.add(`ella-bot:${CHANNEL}`);
+    else w.discord.unknownPost.add(`ella-bot:${CHANNEL}`);
+    if (access === "denied") w.discord.noPost.add(`mina-bot:${CHANNEL}`);
+    else w.discord.unknownPost.add(`mina-bot:${CHANNEL}`);
+    w.detector.answer = { choice: "all", probabilities: { all: 1 } };
+    await say(w, "is anyone here?");
+    expect(w.detector.calls).toHaveLength(0);
+    expect(await reasons(w, "ella")).toEqual([]);
+    expect(await reasons(w, "mina")).toEqual([]);
+    // As soon as a previously unavailable bot is confirmed reachable, it alone is eligible.
+    w.discord.noPost.delete(`ella-bot:${CHANNEL}`);
+    w.discord.unknownPost.delete(`ella-bot:${CHANNEL}`);
+    await say(w, "hello again?");
+    expect(w.detector.calls).toEqual([expect.objectContaining({ candidates: ["ella"] })]);
+    expect(await reasons(w, "ella")).toEqual(["detector"]);
+    expect(await reasons(w, "mina")).toEqual([]);
+  });
+
+  it("doesn't call Jev for a burst after its configured cast was removed", async () => {
+    const w = await world();
+    const raw = w.discord.post(ROOM, "anyone around?");
+    await w.cast.onGuildMessage({ guildId: GUILD, channelId: CHANNEL, messageId: raw.id, castWaifuIds: ["ella", "mina"], authorIsWaifu: false, raw });
+    await w.storage.updateRevisionedJson({ resourceKey: `server:${GUILD}`, relativePath: `user/servers/${GUILD}/server.json`, schema: ServerConfigSchema, fallback: undefined as never,
+      transform: (server) => ({ ...server, channels: { ...server.channels, [CHANNEL]: { ...server.channels[CHANNEL]!, enabledWaifuIds: [] } } }) });
+    w.cast.intake.flushDetector();
+    await w.cast.settle();
+    expect(w.detector.calls).toHaveLength(0);
+    expect(await reasons(w, "ella")).toEqual([]);
+    expect(await reasons(w, "mina")).toEqual([]);
+  });
+
+  it("rechecks access after history preparation, before making a detector model call", async () => {
+    const w = await world();
+    const readPage = w.cast.deps.conversations.readPage.bind(w.cast.deps.conversations);
+    vi.spyOn(w.cast.deps.conversations, "readPage").mockImplementation(async (input) => {
+      const result = await readPage(input);
+      w.discord.noPost.add(`ella-bot:${CHANNEL}`);
+      w.discord.unknownPost.add(`mina-bot:${CHANNEL}`);
+      return result;
+    });
+    await say(w, "anyone here?");
+    expect(w.detector.calls).toHaveLength(0);
+    expect(await reasons(w, "ella")).toEqual([]);
+    expect(await reasons(w, "mina")).toEqual([]);
+  });
+
+  it("drops a detector pick if permission was revoked while the model was running", async () => {
+    const w = await world();
+    w.detector.answer = { choice: "waifu_0", probabilities: { waifu_0: 1 } };
+    const decide = w.detector.decide.bind(w.detector);
+    vi.spyOn(w.detector, "decide").mockImplementation(async (input) => {
+      const answer = await decide(input);
+      w.discord.noPost.add(`ella-bot:${CHANNEL}`);
+      return answer;
+    });
+    await say(w, "anyone here?");
+    expect(w.detector.calls).toHaveLength(1);
+    expect(await reasons(w, "ella")).toEqual([]);
+    expect(await reasons(w, "mina")).toEqual([]);
+  });
+
+  it("drops a detector pick if its channel's cast is removed during the model call", async () => {
+    const w = await world();
+    w.detector.answer = { choice: "waifu_0", probabilities: { waifu_0: 1 } };
+    const decide = w.detector.decide.bind(w.detector);
+    vi.spyOn(w.detector, "decide").mockImplementation(async (input) => {
+      const answer = await decide(input);
+      await w.storage.updateRevisionedJson({ resourceKey: `server:${GUILD}`, relativePath: `user/servers/${GUILD}/server.json`, schema: ServerConfigSchema, fallback: undefined as never,
+        transform: (server) => ({ ...server, channels: { ...server.channels, [CHANNEL]: { ...server.channels[CHANNEL]!, enabledWaifuIds: [] } } }) });
+      return answer;
+    });
+    await say(w, "anyone here?");
+    expect(w.detector.calls).toHaveLength(1);
+    expect(await reasons(w, "ella")).toEqual([]);
+    expect(await reasons(w, "mina")).toEqual([]);
+  });
+
+  it("drops a previously held direct wake if the bot is muted before the burst fires", async () => {
+    const w = await world();
+    const raw = w.discord.post(ROOM, "Ella, hello");
+    await w.cast.onGuildMessage({ guildId: GUILD, channelId: CHANNEL, messageId: raw.id, castWaifuIds: ["ella", "mina"], authorIsWaifu: false, raw });
+    w.discord.noPost.add(`ella-bot:${CHANNEL}`);
+    w.cast.intake.flushDetector();
+    await w.cast.settle();
+    expect(await reasons(w, "ella")).toEqual([]);
+    expect(w.detector.calls).toHaveLength(0);
   });
 
   it("an older history entry that left someone out as busy, in bed time or asleep still reads", async () => {

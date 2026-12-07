@@ -257,6 +257,7 @@ export function registerLifeRoutes(app: FastifyInstance, o: LifeRouteOptions): v
 
   // Reset her short-term memory: a fresh epoch with no summary; notes, plans and queue stay.
   app.post("/api/waifus/:waifuId/life/reset", async (request) => {
+    if (request.assistantDelegation && !request.assistantDelegation.pendingActionId) throw new ApiError(403, "Resetting life through Norma requires dashboard confirmation.", undefined, "AssistantConfirmationRequired");
     const waifuId = waifuIdOf(request.params);
     LifeResetBodySchema.parse(request.body ?? {});
     await existingWaifu(o.storage, waifuId);
@@ -279,6 +280,10 @@ export function registerLifeRoutes(app: FastifyInstance, o: LifeRouteOptions): v
     const waifuId = waifuIdOf(request.params);
     const { itemId } = z.object({ itemId: z.string().regex(/^[0-9a-f]{16}$/u) }).parse(request.params);
     await existingWaifu(o.storage, waifuId);
+    if (request.assistantDelegation) {
+      if (!request.assistantDelegation.pendingActionId) throw new ApiError(403, "Dismissing a review through Norma requires dashboard confirmation.", undefined, "AssistantConfirmationRequired");
+      if ((await readNeedsReview(o.storage, waifuId)).some((item) => item.id === itemId && item.private)) throw new ApiError(403, "Private review items are local-only.", undefined, "PrivateContentLocalOnly");
+    }
     if (!(await dismissNeedsReview(o.storage, waifuId, itemId))) throw notFound("That review line is not listed any more.");
     // Only the id: the mutation layer keeps this response for a day, and review lines may be private.
     return { waifuId, dismissed: itemId };

@@ -77,6 +77,7 @@ export function mergeAppConfigPatch(
     },
     search: { ...current.search, ...patch.search },
     detector: { ...current.detector, ...patch.detector },
+    permissions: { ...current.permissions, ...patch.permissions },
     updates: { ...current.updates, ...patch.updates },
     remoteAccess: { ...current.remoteAccess, ...patch.remoteAccess }
   });

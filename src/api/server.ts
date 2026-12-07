@@ -1,4 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { ModerationInputSchema, ModerationQuerySchema } from "../discord/moderation.js";
+import { createHash, randomUUID } from "node:crypto";
+import { dispatchInternal } from "./internalDispatch.js";
+import { herFileUrl, herPathInput } from "../shared/constants/files.js";
 import { access, readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,7 +101,7 @@ import { assertKnownProvider, assertModelChoiceValid } from "./writeValidation.j
 import { BrowserSecurity, type BrowserSecurityOptions } from "./browserSecurity.js";
 import { installRoutePolicy } from "./routePolicy.js";
 import { ROUTE_POLICY_MANIFEST } from "./routePolicyManifest.js";
-import type { RemoteRequestPrincipal, RequestPrincipal } from "./requestPrincipal.js";
+import { withoutBrowserContext, type RemoteRequestPrincipal, type RequestPrincipal } from "./requestPrincipal.js";
 import { ClientContextV1Schema } from "../shared/schemas/remoteLifecycle.js";
 import { registerAdminOperationRoutes } from "./adminOperations.js";
 import { registerRemoteAccessRoutes } from "./remoteAccess.js";
@@ -510,7 +513,7 @@ export async function createApiServer(options: ApiServerOptions): Promise<Fastif
     if (permissionsChanged && request.assistantDelegation && !request.assistantDelegation.pendingActionId) {
       throw new ApiError(
         403,
-        "The dashboard assistant only proposes changes to who may use /norma; the owner confirms them on a dashboard card.",
+        "The dashboard assistant only proposes changes to /norma access and moderation permissions; the owner confirms them on a dashboard card.",
         undefined,
         "AssistantConfirmationRequired"
       );
@@ -639,6 +642,16 @@ export async function createApiServer(options: ApiServerOptions): Promise<Fastif
 
   options.discordNorma?.register(createDiscordNorma(app, {
     dataRoot: options.dataRoot,
+    readModeration: async (input, requesterId) => {
+      const cast = currentCast();
+      if (!cast) throw new Error("Discord moderation is unavailable.");
+      return cast.readModeration(input, requesterId);
+    },
+    moderate: async (input, requesterId) => {
+      const cast = currentCast();
+      if (!cast) throw new Error("Discord moderation is unavailable.");
+      return cast.moderateMember(input, requesterId);
+    },
     ...(options.assistant?.modelClient ? { modelClient: options.assistant.modelClient } : {})
   }));
   registerAssistantRoutes(app, {
@@ -894,6 +907,28 @@ export async function createApiServer(options: ApiServerOptions): Promise<Fastif
     return saved;
   });
 
+  // Copy only a verified, non-private image from her own files; the card binds path, hash and kind.
+  app.post("/api/waifus/:waifuId/assets/from-file", async (request, reply) => {
+    if (!request.assistantDelegation?.pendingActionId) throw new ApiError(403, "Confirm the profile image on a dashboard card.", undefined, "AssistantConfirmationRequired");
+    const { waifuId } = parseIdParam(request.params, "waifuId");
+    const input = z.object({ path: z.string().min(1).max(1024), kind: z.enum(["pfp", "banner"]), expectedHash: z.string().regex(/^[0-9a-f]{64}$/u) }).strict().parse(request.body);
+    await readWaifu(storage, waifuId);
+    const target = herFileUrl(waifuId, herPathInput(input.path));
+    const reader = withoutBrowserContext(request.principal);
+    const metadata = await dispatchInternal(app, reader, request.assistantDelegation, { method: "GET", url: target });
+    if (metadata.statusCode !== 200) throw new ApiError(409, "The image is unavailable.");
+    const file = metadata.json() as { hash?: string; kind?: string; readOnly?: boolean; private?: boolean; size?: number };
+    if (file.hash !== input.expectedHash || file.kind !== "image" || file.readOnly || file.private || !file.size || file.size > PROFILE_IMAGE_MAX_BYTES) throw new ApiError(409, "The image changed, is private, or is not a supported size; ask again.");
+    const raw = await dispatchInternal(app, reader, request.assistantDelegation, { method: "GET", url: `${target}?raw=1` });
+    const bytes = raw.rawPayload;
+    if (raw.statusCode !== 200 || bytes.byteLength > PROFILE_IMAGE_MAX_BYTES || createHash("sha256").update(bytes).digest("hex") !== input.expectedHash) throw new ApiError(409, "The source image changed; ask again.");
+    const mime = sniffImageMime(bytes);
+    if (!mime || !ASSET_EXT_BY_MIME[mime]) throw badRequest("Unsupported profile image type.");
+    await writeWaifuProfileImage(options.dataRoot, waifuId, input.kind, mime, bytes);
+    syncDiscordProfile(waifuId);
+    return reply.status(201).send({ ok: true, waifuId, kind: input.kind, contentType: mime });
+  });
+
   // Her avatar or banner as saved here (uploaded, or imported from her bot); 404 when she has none.
   app.get("/api/waifus/:waifuId/assets/:kind", async (request, reply) => {
     const { waifuId } = parseIdParam(request.params, "waifuId");
@@ -1009,6 +1044,32 @@ export async function createApiServer(options: ApiServerOptions): Promise<Fastif
   app.get("/api/servers/:guildId/threads", async (request) => {
     const { guildId } = parseIdParam(request.params, "guildId");
     return readThreads(storage, guildId);
+  });
+
+  app.get("/api/servers/:guildId/moderation", async (request) => {
+    const { guildId } = request.params as { guildId: string };
+    const query = request.query as Record<string, unknown>;
+    const input = ModerationQuerySchema.parse({ ...query, ...(query.limit === undefined ? {} : { limit: Number(query.limit) }), guildId });
+    const cast = currentCast();
+    if (!cast) throw new ApiError(503, "Discord moderation is unavailable.");
+    try { return await cast.readModeration(input); }
+    catch (error) { throw new ApiError(409, redactSecrets(error instanceof Error ? error.message : "Discord moderation lookup failed.")); }
+  });
+
+  app.post("/api/servers/:guildId/moderation", async (request) => {
+    if (!request.assistantDelegation?.pendingActionId) {
+      throw new ApiError(403, "Confirm the exact moderation action on a dashboard card.", undefined, "AssistantConfirmationRequired");
+    }
+    const { guildId } = request.params as { guildId: string };
+    const input = ModerationInputSchema.parse(request.body);
+    if (input.guildId !== guildId) throw badRequest("The server IDs must match.");
+    const cast = currentCast();
+    if (!cast) throw new ApiError(503, "Discord moderation is unavailable.");
+    try {
+      return await cast.moderateMember(input);
+    } catch (error) {
+      throw new ApiError(409, redactSecrets(error instanceof Error ? error.message : "Discord moderation failed."));
+    }
   });
 
   app.get("/api/servers/:guildId/members", async (request) => {

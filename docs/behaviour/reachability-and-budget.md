@@ -13,8 +13,10 @@ All times are in the host's time zone (`src/life/clock.ts`).
   limit, per-user wake limit, daily budget, room loop guard; see [triggers.md](triggers.md)). A
   mention at 03:00 wakes her like one at 15:00. Nothing is held, nothing is deferred for the night,
   and no automatic sleep notice is sent.
-- Jev (the addressee detector) offers every cast waifu in the place except one over her daily
-  budget ([detector.md](detector.md)).
+- Confirmed moderation notifications, like owner nudges, actively trigger a life turn even over the daily budget; ordinary wakes remain deferred.
+- Jev (the addressee detector) offers only current cast waifus with confirmed channel send access
+  and remaining daily budget ([detector.md](detector.md)). Unknown access, a ban, timeout or
+  effective text mute excludes that waifu; no candidates means no inference.
 - Her time line names only the time: `[Sat 24 Oct 14:06]` (it said `· awake`, `· busy: …`,
   `· up late`, `· dozing (bed time)` or `· asleep` before).
 - Her system prompt has no `<schedule>` section and no sentence about her day; there is no morning

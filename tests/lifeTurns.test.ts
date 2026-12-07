@@ -428,6 +428,28 @@ describe("turn endings", () => {
     expect(queue.deferred.reason).toBe("budget");
   });
 
+  it("a moderation event actively starts a turn over budget without releasing ordinary wakes", async () => {
+    const w = await lifeWorld(roots, {
+      waifus: [{ id: "ella", name: "Ella", botId: "ella-bot", life: { dailyBudgetUsd: 0.5 } }],
+      scripts: script(toolTurn([{ name: "Read", input: scriptInput.readFile("~/life/places.md") }]), textTurn("I understand the restriction."))
+    });
+    await mkdir(path.join(w.root, "user/usage"), { recursive: true });
+    await appendFile(path.join(w.root, "user/usage", `${w.clock.now().toISOString().slice(0, 10)}.jsonl`), `${JSON.stringify({ at: w.clock.now().toISOString(), waifuId: "ella", purpose: "life", costUsd: 0.75 })}\n`);
+    await reminder(w, "ordinary reminder must wait");
+    // No runNow or separate wake: moderationNotice itself pokes the idle life.
+    await w.cast.moderationNotice("ella", "You were banned from Bake Club. Respect the restriction.");
+    await w.cast.life("ella").whenIdle();
+    expect(w.anthropic.calls).toHaveLength(2); // also allowed the tool-results round over budget
+    const request = JSON.stringify(w.anthropic.calls[0]!.request.messages);
+    expect(request).toContain("moderation-notification");
+    expect(request).toContain("You were banned from Bake Club");
+    expect(request).not.toContain("ordinary reminder must wait");
+    const queue = await readLifeFile(w.storage, "ella", "wakes");
+    expect(queue.immediate).toEqual([]);
+    expect(queue.deferred.items).toEqual([expect.objectContaining({ reason: "reminder", note: "ordinary reminder must wait" })]);
+    expect(w.discord.sent).toEqual([]);
+  }, 10_000);
+
   it("a failed turn's follow-up is armed again after a restart (M13)", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const w = await lifeWorld(roots, { scripts: script(textTurn("following up")) });

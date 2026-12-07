@@ -41,6 +41,7 @@ export const REASON_LABELS: Record<WakeReason, string> = {
   plan: "plan",
   morning: "morning",
   owner: "nudge",
+  moderation: "moderation notice",
   followup: "follow-up",
   wakeup_error: "wakeup stopped",
   free: "free time"
@@ -268,6 +269,7 @@ export const SOLO_TAGS: Record<WakeReason, string> = {
   plan: "plan-notification",
   morning: "away-notification",
   owner: "nudge-notification",
+  moderation: "moderation-notification",
   followup: "follow-up-notification",
   wakeup_error: "wakeup-error-notification",
   free: "free-time-notification"
@@ -447,7 +449,9 @@ export function morningBatch(
   }
   for (const item of o.items) {
     if (isWatch(item) || item.reason === "watch_timeout" || item.reason === "reminder" || item.reason === "plan" || item.reason === "wakeup_error") continue;
-    if (item.reason === "followup") {
+    if (item.reason === "moderation") {
+      lines.push(`  · moderation notice (${dayTimeText(new Date(item.at), view.timeZone)}): ${quote(item.note ?? "A moderation restriction was applied.")}`);
+    } else if (item.reason === "followup") {
       lines.push(`  · ${item.note ?? "something from before still needs you"}`);
     } else if (item.reason === "morning" && item.batch) {
       // An earlier batch she never read (her budget ran out first): its lines without its header

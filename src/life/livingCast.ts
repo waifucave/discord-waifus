@@ -60,7 +60,7 @@ import { TranscriptWriter } from "./transcripts/writer.js";
 import { WebTools } from "./search.js";
 import { abortableSleep, KeyedMutex, Semaphore } from "./sync.js";
 import { createWebBackend, LifeWebFetchCache, type WebBackend } from "./web/index.js";
-import { dropDeferredOf, newWakeId, pendingWakeCount } from "./wakeQueue.js";
+import { dropDeferredOf, enqueueWake, newWakeId, pendingWakeCount } from "./wakeQueue.js";
 import { WakeRouter, type RouteOutcome } from "./wakeRouter.js";
 import { saveWakeupStates } from "./wakeups/schedule.js";
 import { waifusWithPending } from "./wakeups/state.js";
@@ -575,6 +575,13 @@ export class LivingCast {
   }
 
   // ---- owner actions ------------------------------------------------------------------------------------
+
+  /** A system moderation notification has no room place and triggers her life even over budget.
+   * Persist it even while paused or disabled; her next enabled turn delivers it. */
+  async moderationNotice(waifuId: string, note: string): Promise<void> {
+    await this.track(enqueueWake(this.deps.storage, waifuId, { id: newWakeId(), reason: "moderation", note: note.slice(0, 500), at: this.deps.now().toISOString() }));
+    this.pokeLife(waifuId);
+  }
 
   /** `/wake`, the dashboard or the CLI: an `owner` wake (skips her budget, §4.4). */
   async ownerWake(waifuId: string, note?: string): Promise<RouteOutcome> {

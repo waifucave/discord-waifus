@@ -380,11 +380,12 @@ export type SearchConfig = z.infer<typeof SearchConfigSchema>;
 // Who may use what from Discord, by Discord user ID, whatever their roles in a server (spec §36):
 // `norma`, the House bot's `/norma` (the dashboard assistant).
 const PERMISSIONS_FIELDS = {
-  norma: z.array(z.string().regex(/^\d{17,20}$/u, "Use a Discord user ID (17 to 20 digits).")).max(50)
+  norma: z.array(z.string().regex(/^\d{17,20}$/u, "Use a Discord user ID (17 to 20 digits).")).max(50),
+  normaModeration: z.array(z.string().regex(/^\d{17,20}$/u, "Use a Discord user ID (17 to 20 digits).")).max(50)
 };
 const PermissionsConfigSchema = z
-  .object({ norma: PERMISSIONS_FIELDS.norma.default(() => []) })
-  .default(() => ({ norma: [] }));
+  .object({ norma: PERMISSIONS_FIELDS.norma.default(() => []), normaModeration: PERMISSIONS_FIELDS.normaModeration.default(() => []) })
+  .default(() => ({ norma: [], normaModeration: [] }));
 export type PermissionsConfig = z.infer<typeof PermissionsConfigSchema>;
 
 // The addressee detector (spec §4.3): the global native-choice target ("" = none).
@@ -543,7 +544,8 @@ export const UpdateAppConfigBodySchema = z.object({
     target: DetectorTargetOrNoneSchema.optional()
   }).strict().optional(),
   permissions: z.object({
-    norma: PERMISSIONS_FIELDS.norma.optional()
+    norma: PERMISSIONS_FIELDS.norma.optional(),
+    normaModeration: PERMISSIONS_FIELDS.normaModeration.optional()
   }).strict().optional()
 }).strict();
 

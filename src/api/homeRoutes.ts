@@ -32,7 +32,7 @@ import { HomeError, isTextBytes, sha256, type CheckEnv, type HomeStore } from ".
 import { checkEnvFor, homeStoreFor, offlineCheckEnv } from "../life/home/index.js";
 import { isDmFolderPath, isPlacesFile, specialJsonFile, type HerPath, type HerRoot } from "../life/home/pathRules.js";
 import { readsWhole } from "../life/wakeups/file.js";
-import { redactedWakeupsText, wakeupView } from "../life/wakeups/view.js";
+import { isPrivateWakeup, redactedWakeupsText, wakeupView } from "../life/wakeups/view.js";
 import type { LivingCast } from "../life/livingCast.js";
 import { isNotesFile, redactedNotesText } from "../life/notesPrivacy.js";
 import { hostTimeZone } from "../orchestration/context/timeFormat.js";
@@ -471,6 +471,7 @@ export function registerHomeRoutes(app: FastifyInstance, o: HomeRouteOptions): v
   });
 
   app.delete("/api/waifus/:waifuId/wakeups/:wakeupId", async (request) => {
+    refuseUnconfirmedAssistant(request);
     const waifuId = waifuIdOf(request.params);
     const { wakeupId } = z.object({ wakeupId: z.string().regex(WAKEUP_ID) }).parse(request.params);
     const { home } = await homeOf(waifuId);
@@ -479,8 +480,10 @@ export function registerHomeRoutes(app: FastifyInstance, o: HomeRouteOptions): v
     if (!readsWhole(text, entries.length)) throw unreadable();
     let found = false;
     const { clean } = await home.rewriteWakeups((current, side) => {
-      found = current.some((entry) => entry.id === wakeupId);
-      if (!found) return { entries: current, side };
+      const target = current.find((entry) => entry.id === wakeupId);
+      found = target !== undefined;
+      if (!target) return { entries: current, side };
+      if (request.assistantDelegation && isPrivateWakeup(target, side)) throw privateRefused();
       const watches = { ...side.watches };
       const every = { ...side.every };
       const pages = { ...side.pages };
