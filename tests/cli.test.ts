@@ -200,6 +200,39 @@ describe("waifus update", () => {
 });
 
 describe("waifus start", () => {
+  it("hands a macOS SSH host start with Remote Access enabled to the desktop session", async () => {
+    const root = await makeTempRoot(); roots.push(root); silenceCliOutput();
+    await ensureDataLayout(root);
+    const config = remoteStatePaths(root).hostConfig;
+    await mkdir(path.dirname(config), { recursive: true });
+    await writeFile(config, JSON.stringify({ revision: "1", enabled: true, displayName: "Beta", updatedAt: "1" }));
+    const detachedSpawner = vi.fn();
+    const macDesktopHostStarter = vi.fn(async () => ({ kind: "completed" as const, exitCode: 0 }));
+    const code = await runCommand(parseCliArgs(["start", "--data-root", root, "--port", "4888"]), {
+      platform: "darwin", env: { SSH_CONNECTION: "ssh", HOME: "/Users/test" },
+      argv: ["/opt/homebrew/bin/node", "/opt/homebrew/bin/waifus"], execPath: "/opt/homebrew/bin/node", cwd: "/tmp",
+      detachedSpawner, macDesktopHostStarter, processAlive: () => false
+    });
+    expect(code).toBe(0);
+    expect(macDesktopHostStarter).toHaveBeenCalledWith(expect.objectContaining({ args: ["--data-root", root, "--port", "4888"] }));
+    expect(detachedSpawner).not.toHaveBeenCalled();
+  });
+
+  it("does not spawn another backend when an accepted desktop start fails", async () => {
+    const root = await makeTempRoot(); roots.push(root); silenceCliOutput();
+    await ensureDataLayout(root);
+    const config = remoteStatePaths(root).hostConfig;
+    await mkdir(path.dirname(config), { recursive: true });
+    await writeFile(config, JSON.stringify({ revision: "1", enabled: true, displayName: "Beta", updatedAt: "1" }));
+    const detachedSpawner = vi.fn();
+    const code = await runCommand(parseCliArgs(["start", "--data-root", root]), {
+      platform: "darwin", env: { SSH_CONNECTION: "ssh" }, argv: ["node", "waifus"],
+      detachedSpawner, macDesktopHostStarter: async () => ({ kind: "completed", exitCode: 1 }), processAlive: () => false
+    });
+    expect(code).toBe(1);
+    expect(detachedSpawner).not.toHaveBeenCalled();
+  });
+
   it("does not fail a detached start when the spawned backend is still alive", async () => {
     const root = await makeTempRoot();
     roots.push(root);

@@ -12,6 +12,7 @@ import {
 } from "../dashboardCache.js";
 import {
   DashboardDownloader,
+  DashboardDownloaderError,
   type DashboardRemoteClient
 } from "../dashboardDownloader.js";
 import { RemoteSelectedHostProxy } from "./proxy.js";
@@ -19,6 +20,20 @@ import type { RemoteGatewayHandlerSecurity } from "./server.js";
 import { BROWSER_RECOVERY_SCRIPT, recoveryTag, waitingDashboard } from "./browserRecovery.js";
 
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+const DASHBOARD_RETRY_MS = 5_000;
+type DashboardRecoveryError = { kind: "host_changed" | "host_unavailable" | "incompatible" | "verification_failed" | "request_failed"; statusCode?: number };
+
+function recoveryError(error: unknown): DashboardRecoveryError {
+  if (error instanceof DashboardDownloaderError) {
+    const statusCode = error.statusCode;
+    const kind = error.hostError === "RemoteDashboardChanged" ? "host_changed"
+      : error.hostError === "RemoteDashboardUnavailable" ? "host_unavailable"
+      : error.code === "dashboard_component_incompatible" ? "incompatible"
+      : statusCode !== undefined ? "request_failed" : "verification_failed";
+    return { kind, ...(statusCode !== undefined ? { statusCode } : {}) };
+  }
+  return { kind: "verification_failed" };
+}
 
 function acceptsHtml(request: FastifyRequest): boolean {
   return String(request.headers.accept ?? "")
@@ -41,6 +56,7 @@ export type RemoteSelectedHostGatewayOptions = {
   readonly connectionState: () => "direct" | "reconnecting" | "direct_unavailable";
   readonly upstreamOrigins?: ReadonlySet<string>;
   readonly randomBytes?: (size: number) => Uint8Array;
+  readonly now?: () => number;
 };
 
 export class RemoteSelectedHostGateway {
@@ -49,6 +65,8 @@ export class RemoteSelectedHostGateway {
   readonly #randomBytes: (size: number) => Uint8Array;
   #build: VerifiedDashboardBuild | undefined;
   #buildPromise: Promise<VerifiedDashboardBuild> | undefined;
+  #retryAt = 0;
+  #lastBuildError: DashboardRecoveryError | undefined;
 
   constructor(options: RemoteSelectedHostGatewayOptions) {
     this.#options = options;
@@ -71,8 +89,15 @@ export class RemoteSelectedHostGateway {
   ): Promise<unknown> {
     const target = browserContext.canonicalTarget;
     if (browserContext.method === "GET" && target === "/_waifus_remote/resume-state") {
+      const direct = this.#options.connectionState() === "direct";
+      // A direct transport is not a verified dashboard. Probe in the background at a bounded
+      // cadence while the waiting document remains mounted; never reload just to retry a fetch.
+      if (direct && !this.#build && !this.#buildPromise && this.#now() >= this.#retryAt) {
+        void this.#ensureBuild(browserContext).catch(() => undefined);
+      }
       return reply.header("cache-control", "no-store").send({ launch: browserContext.gatewayLaunchId,
-        direct: this.#options.connectionState() === "direct" });
+        direct, dashboardReady: this.#build !== undefined, dashboardLoading: this.#buildPromise !== undefined,
+        ...(this.#lastBuildError ? { dashboardError: this.#lastBuildError } : {}) });
     }
     if (browserContext.method === "GET" && target === "/_waifus_remote/resume.js") {
       return reply.header("cache-control", "no-store").header("content-type", "application/javascript; charset=utf-8").send(BROWSER_RECOVERY_SCRIPT);
@@ -97,8 +122,7 @@ export class RemoteSelectedHostGateway {
 
     const navigation = acceptsHtml(request) && isSpaRoute(pathname) && browserContext.method === "GET";
     if (navigation && !this.#build && this.#options.connectionState() !== "direct") {
-      // Answer a page load at once: the download would wait out the direct timeout first.
-      void this.#ensureBuild(browserContext).catch(() => undefined);
+      // The waiting page polls readiness; avoid trying the manifest while the path is down.
       return reply.header("cache-control", "no-store").header("content-type", "text/html; charset=utf-8")
         .send(waitingDashboard(browserContext.gatewayLaunchId));
     }
@@ -124,7 +148,15 @@ export class RemoteSelectedHostGateway {
         build.manifest,
         assetPath
       );
-    } catch {
+    } catch (error) {
+      // Even an installed build can disappear or fail integrity checks later. Never advertise
+      // a broken index as ready; a subsequent authenticated probe must verify it again.
+      if (navigation && assetPath === "index.html") {
+        this.#build = undefined;
+        this.#noteBuildFailure(error);
+        return reply.header("cache-control", "no-store").header("content-type", "text/html; charset=utf-8")
+          .send(waitingDashboard(browserContext.gatewayLaunchId));
+      }
       return reply.code(503).send({ error: "DashboardUnavailable" });
     }
     if (!verified) return reply.code(404).send({ error: "NotFound" });
@@ -147,6 +179,13 @@ export class RemoteSelectedHostGateway {
     return reply.send(verified.body);
   }
 
+  #now(): number { return this.#options.now?.() ?? Date.now(); }
+
+  #noteBuildFailure(error: unknown): void {
+    this.#lastBuildError = recoveryError(error);
+    this.#retryAt = this.#now() + DASHBOARD_RETRY_MS;
+  }
+
   async #ensureBuild(seed: RemoteBrowserContextV1): Promise<VerifiedDashboardBuild> {
     if (this.#build) return this.#build;
     if (!this.#buildPromise) {
@@ -162,7 +201,12 @@ export class RemoteSelectedHostGateway {
       });
       const operation = downloader.download(this.#options.hostKey).then((build) => {
         this.#build = build;
+        this.#lastBuildError = undefined;
+        this.#retryAt = 0;
         return build;
+      }, (error) => {
+        this.#noteBuildFailure(error);
+        throw error;
       });
       this.#buildPromise = operation;
       void operation.finally(() => {

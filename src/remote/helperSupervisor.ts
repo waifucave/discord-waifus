@@ -419,6 +419,17 @@ export class HelperSupervisor {
   }
 
   async reconnectRuntime(): Promise<HelperRuntimeStatus> {
+    // An explicit host reconnect is also recovery from a failed helper launch. The enabled
+    // host service has already checked activation, loopback bind and bundled dashboard.
+    // Remember the desired runtime even when the original startup failed before startRuntime.
+    if (this.#options.role === "host") {
+      this.#desiredRuntime ??= Object.freeze({});
+      if (this.#snapshot.state !== "ready") {
+        await this.reconnect(); // clears the failure circuit; restores the desired runtime
+        this.#readyClient(); // the attempt can fail closed without throwing
+        if (this.#runtimeActive) return this.#snapshot.runtimeStatus;
+      }
+    }
     const client = this.#readyClient();
     const desired = this.#desiredRuntime;
     const status = await this.#operation("runtime_reconnect", async () => !this.#runtimeActive && desired

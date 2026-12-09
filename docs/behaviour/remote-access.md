@@ -42,11 +42,18 @@ local install; port 3888 must be free locally, and don't stop an unrelated serve
 only a setup aid, never the management transport; close it with Ctrl-C after pairing. On macOS a
 locked login keychain can stop the helper from starting: unlock it locally, or run
 `ssh -t user@host 'security unlock-keychain'` and type the keychain password interactively (never in
-a command, chat or file), then refresh Remote Access; a process started over SSH may need a restart
-from the unlocked session.
+a command, chat or file), then refresh Remote Access. On macOS, ordinary detached `waifus start`
+and `waifus restart` invoked over SSH with Remote Access enabled hand off startup to the existing
+same-user desktop session when available, so the native helper uses its unlocked login keychain.
+The handoff is transient and does not copy SSH credentials or change Keychain permissions. If no
+desktop session is available, the host still starts normally with a warning; Remote Access may need
+the keychain unlocked. An explicit `--foreground` run remains in its invoking session.
 
 The remote downloads and verifies the host's exact dashboard build, so different app versions work
-together when their signed protocols are compatible. Without a usable direct path (for example both
+together when their signed protocols are compatible. The waiting page polls verified-build readiness,
+not just transport connectivity, and retries failed downloads in the background at a bounded cadence.
+It reloads only after the complete build verifies; if the host reports a changed pinned bundle after
+an update, the page tells the owner to restart the host rather than flickering. Without a usable direct path (for example both
 networks block UDP) the connection stays offline instead of falling back to a relay.
 
 **Validation so far**: native installation, signature, credential storage, IPC and cold-restart
@@ -165,7 +172,7 @@ The remote dashboard's CSP allows scripts and styles from itself, images from it
   release sequence/target/protocol/capabilities/secret storage, control state, direct state, last
   direct time, last error code. `stun`, `udp`, `portMapping` are always `unknown` and the relay
   counters always `0` (not measured).
-- `POST /api/remote-access/reconnect`: reconnects the helper (clears the circuit) and resumes pending
+- `POST /api/remote-access/reconnect`: reconnects the direct runtime, or relaunches a failed helper (clears the circuit and restores the enabled host runtime), and resumes pending
   revocations.
 - States: helper `disabled | starting | ready | degraded | failed`; control `inactive | connecting |
   connected | reconnecting | unavailable`; direct `inactive | direct | reconnecting |

@@ -2,6 +2,8 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { runInNewContext } from "node:vm";
+import { BROWSER_RECOVERY_SCRIPT } from "../src/remote/gateway/browserRecovery.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeDashboardManifest } from "../src/remote/dashboardManifest.js";
 import { DashboardCache } from "../src/remote/dashboardCache.js";
@@ -161,6 +163,7 @@ async function selectedGateway(options: {
   readonly client: DashboardRemoteClient;
   readonly incomingContexts?: unknown[];
   readonly connectionState?: () => "direct" | "reconnecting" | "direct_unavailable";
+  readonly now?: () => number;
 }): Promise<RunningRemoteGateway> {
   let selected: RemoteSelectedHostGateway | undefined;
   const gateway = await startRemoteGateway({
@@ -182,6 +185,7 @@ async function selectedGateway(options: {
     connectionShellOrigin: `http://waifus-${"a".repeat(52)}.localhost:49231`,
     localOrigin: gateway.origin,
     connectionState: options.connectionState ?? (() => "direct"),
+    now: options.now,
     randomBytes: deterministicRandom(0x61)
   });
   gateways.push(gateway);
@@ -378,6 +382,60 @@ describe("verified selected-host dashboard serving", () => {
     release?.();
     const opened = await rawRequest(gateway, "/", cookie, "GET", { accept: "text/html" });
     expect(opened.body.toString("utf8")).toContain("<main>fresh</main>");
+  });
+
+  it("keeps a direct but failing host on one stable waiting page and retries verification at a bounded cadence", async () => {
+    const fixture = await dashboardFixture("recovered");
+    const requests: HelperRemoteRequest[] = [];
+    const working = fixtureClient(() => fixture, requests);
+    let unavailable = true;
+    let now = 0;
+    let failed = 0;
+    const client: DashboardRemoteClient = { ...working, request: vi.fn(async (input: HelperRemoteRequest) => {
+      if (!unavailable) return working.request(input);
+      failed++;
+      const body = Buffer.from(JSON.stringify({ error: "RemoteDashboardChanged", message: "private upstream diagnostic" }));
+      return { statusCode: 503, statusMessage: "Unavailable", headers: [["content-type", "application/json; charset=utf-8"], ["content-length", String(body.length)]], body: Readable.from([body]), cancel: vi.fn() };
+    }) };
+    const gateway = await selectedGateway({ dataRoot: fixture.root, client, now: () => now });
+    const cookie = await bootstrap(gateway);
+    const status = async () => JSON.parse((await rawRequest(gateway, "/_waifus_remote/resume-state", cookie)).body.toString());
+    const waiting = await rawRequest(gateway, "/", cookie, "GET", { accept: "text/html" });
+    expect(waiting.body.toString()).toContain("Waiting for your host");
+    expect(await status()).toMatchObject({ direct: true, dashboardReady: false, dashboardLoading: false, dashboardError: { kind: "host_changed", statusCode: 503 } });
+    expect(JSON.stringify(await status())).not.toContain("private upstream diagnostic");
+    expect(failed).toBe(1);
+    now = 4999;
+    expect((await status()).dashboardReady).toBe(false);
+    expect(failed).toBe(1);
+    now = 5000;
+    unavailable = false;
+    // Poll starts the single-flight download without navigating the browser.
+    await status();
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ direct: true, dashboardReady: true, dashboardLoading: false }));
+    expect(requests.filter((r) => r.canonicalTarget === "/api/remote-access/dashboard-manifest")).toHaveLength(1);
+    const dashboard = await rawRequest(gateway, "/", cookie, "GET", { accept: "text/html" });
+    expect(dashboard.body.toString()).toContain("<main>recovered</main>");
+  });
+
+  it("reloads the waiting document only after the verified dashboard is ready, never on transport alone", async () => {
+    const reload = vi.fn();
+    const status = { textContent: "", dataset: {} as Record<string, string> };
+    let poll: (() => Promise<void>) | undefined;
+    let state = { direct: true, dashboardReady: false, dashboardLoading: false, launch: "same", dashboardError: { kind: "host_changed" } };
+    runInNewContext(BROWSER_RECOVERY_SCRIPT, {
+      document: { currentScript: { dataset: { launch: "same", waiting: "true" } }, getElementById: () => status, addEventListener: () => undefined },
+      window: { location: { reload }, addEventListener: () => undefined },
+      fetch: async () => ({ ok: true, json: async () => state }), AbortSignal,
+      setInterval: (callback: () => Promise<void>) => { poll = callback; }
+    });
+    await vi.waitFor(() => expect(status.textContent).toContain("Restart the host"));
+    for (let i = 0; i < 5; i++) await poll?.();
+    expect(reload).not.toHaveBeenCalled();
+    state = { ...state, dashboardReady: true };
+    await poll?.();
+    await poll?.();
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("proxies API requests without downloading or exposing the dashboard manifest first", async () => {

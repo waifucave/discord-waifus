@@ -388,6 +388,21 @@ describe("host remote-access lifecycle service", () => {
     expect(supervisor.reconnectCalls).toBe(0);
   });
 
+  it("restores status subscriptions and publishes a successful explicit reconnect after failed startup", async () => {
+    const root = await makeRoot();
+    await enableRemoteAccess(root);
+    const supervisor = new FakeSupervisor();
+    supervisor.startError = Object.assign(new Error("initial launch failed"), { code: "helper_unavailable" });
+    const remote = service(root, supervisor);
+    await remote.start();
+    expect(remote.getRuntimeSummary().helperState).toBe("failed");
+    supervisor.startError = undefined;
+    await remote.reconnect();
+    expect(remote.getRuntimeSummary().helperState).toBe("ready");
+    supervisor.emit(supervisorSnapshot({ state: "degraded" }));
+    expect(remote.getRuntimeSummary().helperState).toBe("degraded");
+  });
+
   it("fails remote startup on non-loopback bind or an active custom dashboard", async () => {
     const firstRoot = await makeRoot();
     await enableRemoteAccess(firstRoot);
@@ -395,6 +410,8 @@ describe("host remote-access lifecycle service", () => {
     const exposed = service(firstRoot, firstSupervisor, { effectiveHost: "0.0.0.0" });
     await exposed.start();
     expect(firstSupervisor.startCalls).toBe(0);
+    await expect(exposed.reconnect()).rejects.toMatchObject({ code: "bind_not_loopback" });
+    expect(firstSupervisor.reconnectRuntimeCalls).toBe(0);
     expect(exposed.getRuntimeSummary()).toMatchObject({
       enabled: true,
       helperState: "failed",
@@ -407,6 +424,8 @@ describe("host remote-access lifecycle service", () => {
     const custom = service(secondRoot, secondSupervisor, { dashboardSource: "custom" });
     await custom.start();
     expect(secondSupervisor.startCalls).toBe(0);
+    await expect(custom.reconnect()).rejects.toMatchObject({ code: "custom_dashboard_unsupported" });
+    expect(secondSupervisor.reconnectRuntimeCalls).toBe(0);
     expect(custom.getRuntimeSummary()).toMatchObject({
       helperState: "failed",
       lastErrorCode: "custom_dashboard_unsupported"

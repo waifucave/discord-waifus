@@ -21,6 +21,7 @@ import {
 } from "../shared/schemas/remoteAccess.js";
 import { RemoteAccessConfigV1Schema } from "../shared/schemas/remoteLifecycle.js";
 import { remoteStatePaths } from "../remote/paths.js";
+import { launchMacDesktopHost, shouldStartMacDesktopHost, type MacDesktopHostOptions, type MacDesktopHostResult } from "./macosDesktopHost.js";
 import { inspectRememberedHostState } from "../remote/rememberedHosts.js";
 import { diagnoseBundledOcr } from "../orchestration/ocrPackages.js";
 import { StorageService } from "../storage/storageService.js";
@@ -84,6 +85,8 @@ export type CliRuntimeOptions = RemoteCliOptions & {
   execPath?: string;
   cwd?: string;
   detachedSpawner?: CliDetachedSpawner;
+  /** Test seam for the same-user macOS desktop-session start handoff. */
+  macDesktopHostStarter?: (options: MacDesktopHostOptions) => Promise<MacDesktopHostResult>;
   detachedBackendWaiter?: (dataRoot: string, pid: number, timeoutMs: number) => Promise<RuntimeState | undefined>;
   processAlive?: (pid: number) => boolean;
   /** Test hook: OS process start time (epoch ms) used to verify a pid is still the host. */
@@ -214,6 +217,31 @@ async function startDetachedCommand(
   const entrypoint = argv[1];
   if (!entrypoint) {
     throw new Error("Cannot locate waifus CLI entrypoint for detached start.");
+  }
+  const env = options.env ?? process.env;
+  if ((!options.detachedSpawner || options.macDesktopHostStarter) && await shouldStartMacDesktopHost(options.platform ?? process.platform, env, dataRoot)) {
+    const result = await (options.macDesktopHostStarter ?? launchMacDesktopHost)({
+      executable: options.execPath ?? process.execPath, entrypoint, args: backendStartArgs(parsed, dataRoot), cwd: options.cwd ?? process.cwd(), env
+    });
+    if (result.kind !== "unavailable") {
+      const host = await readProcessState(appDataPath(dataRoot, "pid.json"), RuntimeStateReadSchema);
+      if (host && await hostPidIsGenuine(dataRoot, host, probe)) {
+        console.log(`waifus backend running at http://127.0.0.1:${host.port} (macOS desktop session)`);
+        console.log(`data root: ${dataRoot}`);
+        return 0;
+      }
+      const lock = await hostInstanceState(dataRoot, probe);
+      if (lock.state === "starting" || lock.state === "running" || (result.kind === "completed" && result.exitCode === 0)) {
+        console.log("waifus backend started in the macOS desktop session; it may still be initializing.");
+        console.log(`logs: ${appDataPath(dataRoot, "logs", "backend.log")}`);
+        return 0;
+      }
+      // An accepted launch may already have spawned a child: never start a second process here.
+      console.error("waifus desktop-session startup did not complete.");
+      console.error(`logs: ${appDataPath(dataRoot, "logs", "backend.log")}`);
+      return 1;
+    }
+    console.warn("No macOS desktop launch was available; Remote Access may require the login keychain to be unlocked. Starting the host normally.");
   }
   const detachedSpawner = options.detachedSpawner ?? spawn;
   const child = detachedSpawner(options.execPath ?? process.execPath, [entrypoint, "start", "--foreground", ...backendStartArgs(parsed, dataRoot)], {

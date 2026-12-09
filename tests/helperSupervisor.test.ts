@@ -907,6 +907,25 @@ describe("role-neutral helper supervisor", () => {
     await supervisor.close();
   });
 
+  it("an explicit host runtime reconnect relaunches a failed helper and starts the desired runtime", async () => {
+    const factory = new FakeProcessFactory();
+    factory.launchError = Object.assign(new Error("launch failed"), { code: "helper_unavailable" });
+    const { supervisor } = await makeSupervisor(factory);
+    await supervisor.start();
+    expect(supervisor.snapshot().state).not.toBe("ready");
+    factory.launchError = undefined;
+    const startRuntime = vi.fn(async () => helperStatus({ directState: "direct" }));
+    const reconnectRuntime = vi.fn(async () => helperStatus());
+    const recovery = supervisor.reconnectRuntime();
+    await vi.waitFor(() => expect(factory.launches).toHaveLength(1));
+    factory.launches[0]!.resolveAuthenticated(helperClient({ startRuntime, reconnectRuntime }));
+    await expect(recovery).resolves.toMatchObject({ directState: "direct" });
+    expect(supervisor.snapshot()).toMatchObject({ state: "ready", consecutiveFailures: 0, restartScheduled: false });
+    expect(startRuntime).toHaveBeenCalledTimes(1);
+    expect(reconnectRuntime).not.toHaveBeenCalled();
+    await supervisor.close();
+  });
+
   it("slowly retries after the failure circuit opens instead of giving up", async () => {
     vi.useFakeTimers();
     const factory = new FakeProcessFactory();

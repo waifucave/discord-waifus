@@ -500,8 +500,24 @@ export class RemoteAccessService {
     if (!this.#started || this.#closed || !this.#summary?.enabled) {
       throw new RemoteAccessInactiveError();
     }
-    await this.#options.supervisor.reconnectRuntime();
-    this.#rememberHelperSnapshot(this.#options.supervisor.snapshot());
+    const state = this.#requireState();
+    if (state.installation.activationReference === null) throw new ActivationRequiredError();
+    if (!await this.#effectiveBindIsLoopback()) throw new RemoteAccessEnableBlockedError("bind_not_loopback");
+    if (this.#options.dashboard.source !== "bundled") throw new RemoteAccessEnableBlockedError("custom_dashboard_unsupported");
+    // Startup failure unsubscribes from helper status. Reattach before an explicit recovery,
+    // so the new helper's state and any later failures reach the host runtime/UI.
+    if (this.#closed || !this.#state?.config.enabled) throw new RemoteAccessInactiveError();
+    this.#subscribeSupervisor();
+    try {
+      await this.#options.supervisor.reconnectRuntime();
+      if (this.#closed || !this.#state?.config.enabled) throw new RemoteAccessInactiveError();
+      const snapshot = this.#options.supervisor.snapshot();
+      this.#rememberHelperSnapshot(snapshot);
+      this.#publish(snapshotSummary(this.#state, snapshot));
+    } catch (error) {
+      if (!this.#closed && this.#state?.config.enabled) this.#publish(failedSummary(this.#state, lifecycleErrorCode(error)));
+      throw error;
+    }
     await this.#recoverPendingDeviceRevocations().catch(() => undefined);
   }
 

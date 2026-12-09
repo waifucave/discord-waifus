@@ -35,8 +35,22 @@ export const BROWSER_RECOVERY_SCRIPT = `(() => {
         return;
       }
       const state = await response.json();
-      connectionNotice(state.direct === true ? (waiting ? "Connected, opening the dashboard…" : "") : "Reconnecting…", state.direct === true ? "ok" : "warn");
-      if (state.direct === true && (waiting || state.launch !== original)) {
+      const direct = state.direct === true;
+      const ready = direct && state.dashboardReady === true;
+      const needsDashboard = waiting || state.launch !== original;
+      if (!direct) connectionNotice("Reconnecting…", "warn");
+      else if (ready) connectionNotice(needsDashboard ? "Connected, opening the dashboard…" : "", "ok");
+      else if (needsDashboard) {
+        const error = state.dashboardError;
+        const message = error?.kind === "host_changed" ? "Host dashboard changed. Restart the host to finish its update."
+          : error?.kind === "host_unavailable" ? "Connected, but the host dashboard is unavailable. Retrying…"
+          : error?.kind === "incompatible" ? "The host requires a newer remote connector."
+          : state.dashboardLoading ? "Connected, verifying the dashboard…"
+          : error?.kind === "request_failed" && Number.isInteger(error.statusCode) ? "Host dashboard request failed (HTTP " + error.statusCode + "). Retrying…"
+          : "Connected, waiting for a verified dashboard…";
+        connectionNotice(message, error?.kind === "host_changed" || error?.kind === "incompatible" ? "err" : "warn");
+      } else connectionNotice("", "ok");
+      if (ready && needsDashboard) {
         navigating = true;
         // Keep the same isolated URL and fragment, but load the restarted host's bundle.
         window.location.reload();
@@ -86,5 +100,5 @@ code{font:12px var(--mono);color:var(--text);user-select:all}
 
 /** Shown instead of the dashboard until the host answers over the direct path; it reloads itself. */
 export function waitingDashboard(launch: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Discord Waifus</title><style>${WAITING_STYLE}</style>${recoveryTag(launch, true)}</head><body><main class="waiting"><header class="cell brand"><span class="mark">W</span><span class="title">Discord Waifus</span></header><section class="cell hero"><p class="eyebrow">Remote Access</p><h1>Waiting for your host</h1><p>Your dashboard opens here by itself as soon as the host answers over the direct connection. This page checks again every few seconds, so there is nothing to do.</p></section><footer class="cell foot"><span id="waifus-waiting-status" class="chip" data-tone="warn" role="status">Connecting…</span><span class="hint">The host must be running and awake. To manage saved hosts, run <code>waifus remote --setup</code>.</span></footer></main></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Discord Waifus</title><style>${WAITING_STYLE}</style>${recoveryTag(launch, true)}</head><body><main class="waiting"><header class="cell brand"><span class="mark">W</span><span class="title">Discord Waifus</span></header><section class="cell hero"><p class="eyebrow">Remote Access</p><h1>Waiting for your host</h1><p>Your dashboard opens here by itself once the host answers and its dashboard is verified. This page checks again every few seconds without reloading.</p></section><footer class="cell foot"><span id="waifus-waiting-status" class="chip" data-tone="warn" role="status">Connecting…</span><span class="hint">The host must be running and awake. To manage saved hosts, run <code>waifus remote --setup</code>.</span></footer></main></body></html>`;
 }

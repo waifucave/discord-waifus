@@ -49,10 +49,12 @@ export type DashboardDownloaderErrorCode =
   | "dashboard_asset_response_invalid"
   | "dashboard_component_incompatible";
 
-class DashboardDownloaderError extends Error {
+export class DashboardDownloaderError extends Error {
   constructor(
     readonly code: DashboardDownloaderErrorCode,
-    detail: string
+    detail: string,
+    readonly statusCode?: number,
+    readonly hostError?: "RemoteDashboardChanged" | "RemoteDashboardUnavailable"
   ) {
     super(`${code}: ${detail}`);
     this.name = "DashboardDownloaderError";
@@ -140,7 +142,7 @@ export class DashboardDownloader {
       options.signal
     );
     try {
-      this.#requireSuccess(manifestResponse, "dashboard_manifest_response_invalid");
+      await this.#requireSuccess(manifestResponse, "dashboard_manifest_response_invalid");
       if (
         singleHeader(
           manifestResponse,
@@ -194,13 +196,23 @@ export class DashboardDownloader {
     });
   }
 
-  #requireSuccess(
+  async #requireSuccess(
     response: HelperRemoteResponse,
     code: DashboardDownloaderErrorCode
-  ): void {
-    if (response.statusCode !== 200) {
-      return fail(code, "Host dashboard request did not return HTTP 200.");
+  ): Promise<void> {
+    if (response.statusCode === 200) return;
+    // Only two fixed host error codes are meaningful for recovery. Do not surface arbitrary
+    // upstream response text, paths or diagnostics to the waiting browser.
+    let hostError: DashboardDownloaderError["hostError"];
+    if (response.statusCode === 503) {
+      try {
+        const length = contentLength(response, 4096, code);
+        const body: unknown = JSON.parse((await readBounded(response.body, length, code)).toString("utf8"));
+        const error = body && typeof body === "object" && "error" in body ? body.error : undefined;
+        if (error === "RemoteDashboardChanged" || error === "RemoteDashboardUnavailable") hostError = error;
+      } catch { /* Missing or malformed diagnostic bodies never affect authorization or retries. */ }
     }
+    throw new DashboardDownloaderError(code, "Host dashboard request did not return HTTP 200.", response.statusCode, hostError);
   }
 
   #assertCompatible(manifest: VerifiedDashboardBuild["manifest"]): void {
@@ -227,7 +239,7 @@ export class DashboardDownloader {
     const target = `/api/remote-access/dashboard-assets/${buildId}/${asset.path}`;
     const response = await this.#request(target, "*/*", signal);
     try {
-      this.#requireSuccess(response, "dashboard_asset_response_invalid");
+      await this.#requireSuccess(response, "dashboard_asset_response_invalid");
       if (
         singleHeader(response, "content-type", "dashboard_asset_response_invalid")
         !== asset.contentType
